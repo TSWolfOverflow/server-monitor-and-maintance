@@ -385,3 +385,84 @@ phải vì cgroup. Đã sửa và ghi nhận thẳng ở đây.
   thật, đầy đĩa/inode thật, mất SSH thật, production/managed
   hosting thật.
 - Chưa đủ bằng chứng để tuyên bố production-ready.
+
+## Vòng nghiệm thu thực tế (baseline ce297670, 2026-12-22)
+
+Không mở rộng tính năng; chỉ sửa lỗi cụ thể phát hiện khi nghiệm
+thu, còn lại giữ BLOCKED + bàn giao bộ lệnh cho Codex
+(`docs/acceptance-runbook-2026-12-22.md`,
+`tests/acceptance-real-host.sh`). Không dùng
+`--allow-unconfined-build` để lách nghiệm thu, không production.
+
+### Lỗi cụ thể đã sửa
+
+- SEC-026 (xác minh scope): trước đây chỉ kiểm tra controller ở
+  hierarchy root. Nay build process tự xác minh từ bên trong
+  chính scope của nó trước khi exec lệnh build: đọc
+  `/proc/self/cgroup`, kiểm tra `memory.max`, `memory.high`,
+  `memory.swap.max=0`, `cpu.max` đúng quota, `pids.max` và
+  `io.max` rbps/wbps đúng thiết bị/giới hạn; tên cgroup phải
+  đúng unit build. Bất kỳ giá trị thiếu/sai/không đọc được đều
+  từ chối, lệnh build không được chạy. Trên host cô lập này
+  (controller không delegate, scope bị cgroup namespace che)
+  verifier từ chối thật với exit 3, lệnh đích không chạy, và
+  `run_limited` không có flag vẫn từ chối build.
+- SEC-029 (pivot_root theo kiến trúc): bootstrap hardcode
+  syscall 155 (chỉ x86_64) — trên arm64 build isolation sẽ fail
+  (hoặc tệ hơn nếu số syscall trùng lệnh khác). Nay map theo
+  `platform.machine()`: x86_64=155, aarch64/arm64=41,
+  armv7l/armv6l=218, i386/i686=217, riscv64=41, ppc64le/ppc64=
+  203, s390x=217, loongarch64=41; kiến trúc lạ bị từ chối rõ
+  ràng trước khi build, không build không cô lập.
+- SEC-027 (ngân sách FPM theo RAM thật): ngân sách cũ tính cố
+  định 64 MiB/worker. Đo thật trên host cô lập: worker idle
+  ~15-17 MiB RSS, cấp phát PHP 50 MiB (peak
+  `memory_get_peak_usage` 52,436,992) đẩy RSS lên 66,928 KiB,
+  tức RSS ≈ RAM dùng + ~15 MiB; với `memory_limit` mặc định
+  128M một worker hợp lệ tới ~144 MiB, ngân sách cũ đếm thiếu
+  hơn 2 lần. Nay mỗi pool tính theo `memory_limit` cấu hình
+  thật (php_admin_value/php_value của pool, else php.ini +
+  conf.d của version, else mặc định PHP 128M) + 16 MiB
+  overhead, sàn 64 MiB; `memory_limit=-1` (không giới hạn) làm
+  pool thành unknown và gate fail-closed. Worker thêm/migrate
+  tính theo pool lớn nhất hiện hữu. Đồng thời sửa
+  `new_pool_max_children` trừ phần OPcache của master mới,
+  trước đây setup-fpm tự cấp số worker rồi tự gate từ chối trên
+  máy nhỏ. Hệ quả thật trên host này: 30 worker cấu hình sẵn
+  đếm committed 4,832 MiB (trước ~2 GiB), `new_pool_max=0`,
+  không cấp thêm; cấu hình đang chạy không bị tự giảm.
+
+### Bằng chứng vòng này
+
+- Unit: 109/109 PASS (100 cũ + 9 mới: scope verify đúng/sai/
+  thiếu/sai unit, pivot_root map + arch lạ từ chối, FPM
+  memory_limit 256M, unlimited fail-closed, parse size,
+  new-pool chừa OPcache).
+- Sandbox integration: PASS.
+- Probe thật trên host cô lập: `acceptance-real-host.sh probe`
+  exit 2 BLOCKED đúng (MemTotal 7,997 MiB không phải VM
+  2/4 GiB, controllers rỗng, in-scope verification từ chối);
+  script không stress host khi chưa chứng minh enforcement.
+- FPM load đo thật: 1 request cấp phát 48 MiB trên site sec-a
+  (PHP 8.6.1 pool-a), RSS worker 16,948 -> 66,928 KiB, peak
+  PHP 50 MiB; file probe đã xoá sau đo.
+- integration-security.sh / integration-low-resource.sh:
+  NOT_RUN vòng này vì chúng dùng `--allow-unconfined-build` cho
+  phần build trên host không delegate; bằng chứng vòng trước
+  giữ nguyên, không dùng làm nghiệm thu vòng này.
+
+### BLOCKED / NOT_RUN vòng này
+
+- BLOCKED: build PHP thật trên VM 2 GiB và 4 GiB có cgroup
+  enforcement thật + đo peak CPU/RAM/IO/disk/thời gian và ảnh
+  hưởng website/database; kernel enforcement của
+  MemoryMax/TasksMax/CPUQuota/IO; reboot thật; pivot_root trên
+  arm64/kiến trúc khác x86_64 (mới có unit map, chưa chạy máy
+  thật). Bàn giao: `docs/acceptance-runbook-2026-12-22.md` +
+  `tests/acceptance-real-host.sh` (probe/build/load/shortage/
+  recovery/reboot-prepare/reboot-verify, exit 2 = BLOCKED).
+- NOT_RUN: database tải nặng đồng thời với build, sudo binary
+  thật, SIGKILL ngẫu nhiên/giữa dpkg configure,
+  maintainer-script failure thật, đầy đĩa/inode thật, mất SSH
+  thật, production/managed hosting thật.
+- Chưa đủ bằng chứng để tuyên bố production-ready.

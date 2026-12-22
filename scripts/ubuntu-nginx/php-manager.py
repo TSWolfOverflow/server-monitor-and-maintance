@@ -1954,6 +1954,7 @@ class Manager:
                 pools.append({"file": str(conf), "name": conf.stem,
                               "listen": None, "user": None,
                               "group": None, "max_children": None,
+                              "memory_limit": None,
                               "version": pool_version,
                               "unknown": True})
                 continue
@@ -1963,6 +1964,9 @@ class Manager:
             group = re.search(r"^group\s*=\s*(\S+)", text, re.M)
             children = re.search(
                 r"^pm\.max_children\s*=\s*(\d+)", text, re.M)
+            mem_limit = re.search(
+                r"^php_(?:admin_)?value\[memory_limit\]\s*=\s*"
+                r"(-?\d+[KMGkmg]?)", text, re.M)
             # Attribute the pool to its PHP version from the config
             # path, so custom socket names still map to a consumer.
             pool_version = None
@@ -1977,6 +1981,8 @@ class Manager:
                           "group": group.group(1) if group else None,
                           "max_children": int(children.group(1))
                           if children else None,
+                          "memory_limit": mem_limit.group(1)
+                          if mem_limit else None,
                           "version": pool_version})
         return pools
 
@@ -4417,8 +4423,22 @@ def stop_build_scopes(m, transaction_ids):
                            capture_output=True, timeout=30)
 
 
-def _scope_argv(m, budget, unit, timeout, work_dir):
+def _scope_plan(m, budget, unit, timeout, work_dir):
+    """Scope argv plus the exact cgroup values the build process
+    must verify from inside its own scope before exec (SEC-026
+    acceptance: root-hierarchy controllers are not proof that
+    this scope's limits were applied by the kernel)."""
     memory_max = budget.get("memory_max") or BUILD_PEAK_BYTES
+    expected = {
+        "unit": unit,
+        "memory_max": memory_max,
+        "memory_high": int(memory_max * 0.8),
+        "memory_swap_max": 0,
+        "cpu_quota_percent": budget.get("cpu_quota_percent", 100),
+        "tasks_max": budget.get("tasks_max", 256),
+        "io_device": None,
+        "io_bps": 64 * MIB,
+    }
     props = [
         f"MemoryMax={memory_max}",
         f"MemoryHigh={int(memory_max * 0.8)}",
@@ -4439,13 +4459,131 @@ def _scope_argv(m, budget, unit, timeout, work_dir):
             if os.path.exists(node):
                 props.append(f"IOReadBandwidthMax={node} 64M")
                 props.append(f"IOWriteBandwidthMax={node} 64M")
+                expected["io_device"] = \
+                    f"{os.major(dev)}:{os.minor(dev)}"
         except OSError:
             pass
     argv = ["systemd-run", "--scope", "--collect", "--quiet",
             f"--unit={unit}"]
     for prop in props:
         argv += ["-p", prop]
-    return argv + ["--"]
+    return argv + ["--"], expected
+
+
+def _scope_argv(m, budget, unit, timeout, work_dir):
+    return _scope_plan(m, budget, unit, timeout, work_dir)[0]
+
+
+def verify_scope_limits(expected, cgroup_root="/sys/fs/cgroup",
+                        proc_cgroup="/proc/self/cgroup"):
+    """SEC-026: verify, from inside the build scope, that the
+    kernel cgroup files carry exactly the requested hard limits.
+    Returns a list of problems; empty means verified. Any
+    unreadable/missing/mismatched value is a problem (fail
+    closed: the build command is never exec'd)."""
+    problems = []
+    try:
+        lines = Path(proc_cgroup).read_text().splitlines()
+    except OSError as exc:
+        return [f"cannot read {proc_cgroup}: {exc}"]
+    rel = None
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            rel = parts[2]
+    if not rel or rel == "/":
+        return ["process is not inside a dedicated cgroup scope"]
+    if Path(rel).name != expected.get("unit"):
+        problems.append(
+            f"cgroup {rel} is not the build scope "
+            f"{expected.get('unit')}")
+    # Cgroup namespaces may prefix ../ offsets; clamp them like
+    # detect_resources does. If the scope is then not visible
+    # under cgroup_root, reads fail and verification refuses.
+    parts = [part for part in rel.split("/")
+             if part not in ("", ".", "..")]
+    base = Path(cgroup_root).joinpath(*parts)
+
+    def read(name):
+        try:
+            return (base / name).read_text().strip()
+        except OSError:
+            problems.append(f"{name} unreadable in {base}")
+            return None
+
+    def check_int(name, want):
+        got = read(name)
+        if got is not None and got != str(want):
+            problems.append(f"{name}={got}, expected {want}")
+
+    check_int("memory.max", expected["memory_max"])
+    check_int("memory.high", expected["memory_high"])
+    check_int("memory.swap.max", expected["memory_swap_max"])
+    check_int("pids.max", expected["tasks_max"])
+    cpu_max = read("cpu.max")
+    if cpu_max is not None:
+        fields = cpu_max.split()
+        want_quota = expected["cpu_quota_percent"] * 1000
+        # cpu.max is "quota period"; quota/period must equal the
+        # requested percent (systemd may scale both fields).
+        try:
+            quota, period = int(fields[0]), int(fields[1])
+            if quota * 100000 != want_quota * period:
+                problems.append(
+                    f"cpu.max={cpu_max}, expected quota "
+                    f"{expected['cpu_quota_percent']}%")
+        except (ValueError, IndexError):
+            problems.append(f"cpu.max={cpu_max!r} is not a quota")
+    if expected.get("io_device"):
+        io_max = read("io.max")
+        if io_max is not None:
+            line = next((ln for ln in io_max.splitlines()
+                         if ln.startswith(
+                             expected["io_device"] + " ")), None)
+            if line is None:
+                problems.append(
+                    f"io.max has no line for "
+                    f"{expected['io_device']}")
+            else:
+                for key in ("rbps", "wbps"):
+                    match = re.search(rf"{key}=(\d+)", line)
+                    if not match or not (
+                            0 < int(match.group(1))
+                            <= expected["io_bps"]):
+                        problems.append(
+                            f"io.max {key} not capped at "
+                            f"{expected['io_bps']}: {line}")
+    return problems
+
+
+def _verify_scope_main(argv):
+    """Hidden entry: run inside the build scope, verify its
+    cgroup limits, then exec the real build command."""
+    try:
+        expected = json.loads(argv[0])
+        assert argv[1] == "--" and len(argv) > 2
+    except (ValueError, IndexError, AssertionError):
+        print("SEC-026 scope verification: bad invocation",
+              file=sys.stderr)
+        return 3
+    problems = verify_scope_limits(expected)
+    if problems:
+        for problem in problems:
+            print(f"SEC-026 scope verification failed: {problem}",
+                  file=sys.stderr)
+        print("Refusing to start build: scope limits are not "
+              "proven enforced.", file=sys.stderr)
+        return 3
+    print(f"[low-resource] scope {expected['unit']} verified "
+          f"in-cgroup: memory.max={expected['memory_max'] // MIB}"
+          f"MiB memory.swap.max=0 "
+          f"cpu_quota={expected['cpu_quota_percent']}% "
+          f"pids.max={expected['tasks_max']}"
+          + (f" io<={expected['io_bps'] // MIB}MiB/s"
+             if expected.get("io_device") else ""))
+    cmd = argv[2:]
+    os.execvpe(cmd[0], cmd, os.environ)
+    return 3  # unreachable
 
 
 def run_limited(m, argv, cwd=None, env=None, budget=None,
@@ -4472,7 +4610,11 @@ def run_limited(m, argv, cwd=None, env=None, budget=None,
     prefix = []
     if enforcement["enforced"]:
         unit = build_scope_unit(m)
-        prefix = _scope_argv(m, budget, unit, timeout, work_dir)
+        prefix, expected = _scope_plan(m, budget, unit, timeout,
+                                       work_dir)
+        # Decisive check happens inside the scope, before exec.
+        argv = [sys.executable, os.path.abspath(__file__),
+                "_verify-scope", json.dumps(expected), "--"] + argv
         print(f"[low-resource] {label}: cgroup scope {unit} "
               f"MemoryMax={memory_max // MIB}MiB "
               f"CPUQuota={budget.get('cpu_quota_percent', 100)}% "
@@ -4687,7 +4829,15 @@ for ro in spec.get("ro",[]):
 dirs(newroot+work)
 mount(work,newroot+work,None,MS_BIND|MS_REC)
 dirs(newroot+"/.old")
-if libc.syscall(155,newroot.encode(),(newroot+"/.old").encode())!=0:
+import platform
+PIVOT_ROOT_NR={"x86_64":155,"i386":217,"i686":217,"aarch64":41,
+ "arm64":41,"armv7l":218,"armv6l":218,"riscv64":41,"ppc64le":203,
+ "ppc64":203,"s390x":217,"loongarch64":41}
+nr=PIVOT_ROOT_NR.get(platform.machine())
+if nr is None:
+    raise OSError(38,"pivot_root: unsupported architecture "
+                  +platform.machine())
+if libc.syscall(nr,newroot.encode(),(newroot+"/.old").encode())!=0:
     e=ctypes.get_errno()
     raise OSError(e,"pivot_root: "+os.strerror(e))
 os.chdir("/")
@@ -4745,9 +4895,21 @@ def _proc_starttime(pid):
         return "0"
 
 
+PIVOT_ROOT_ARCHES = ("x86_64", "i386", "i686", "aarch64",
+                     "arm64", "armv7l", "armv6l", "riscv64",
+                     "ppc64le", "ppc64", "s390x", "loongarch64")
+
+
 def isolated_argv(m, argv, cwd, work_dir, ro_paths=()):
     """SEC-029: wrap a build command in namespace isolation.
     Fail closed: no unshare, no build."""
+    import platform
+    if platform.machine() not in PIVOT_ROOT_ARCHES:
+        raise ManagerError(
+            "Refusing unisolated build (SEC-029): pivot_root "
+            f"syscall number unknown for architecture "
+            f"{platform.machine()!r}; build isolation cannot be "
+            "guaranteed on this CPU.", 3)
     if not shutil.which("unshare"):
         raise ManagerError(
             "Refusing unisolated build (SEC-029): unshare "
@@ -4992,6 +5154,71 @@ def normalize_stage_modes(stage):
         os.close(fd)
 
 FPM_CHILD_BYTES = 64 * MIB
+# Measured 2026-12-22 on the isolated host: an idle FPM worker
+# sits at ~15-17 MiB RSS and a 50 MiB PHP allocation raised it
+# to ~65 MiB, i.e. RSS ~= memory in use + ~15 MiB. A worker may
+# legitimately grow to its memory_limit (PHP default 128M), so
+# budgeting a flat 64 MiB per child undercounts by >2x.
+FPM_CHILD_OVERHEAD = 16 * MIB
+PHP_DEFAULT_MEMORY_LIMIT = 128 * MIB
+
+
+def parse_php_size(value):
+    """PHP shorthand size to bytes; -1 stays -1 (unlimited),
+    unparseable returns None."""
+    if value is None:
+        return None
+    match = re.fullmatch(r"(-?\d+)([KMGkmg]?)", str(value).strip())
+    if not match:
+        return None
+    number = int(match.group(1))
+    if number < 0:
+        return -1
+    factor = {"": 1, "K": 1024, "M": MIB, "G": 1024 * MIB}[
+        match.group(2).upper()]
+    return number * factor
+
+
+def configured_memory_limit_bytes(m, version):
+    """memory_limit configured for a version (php.ini then
+    conf.d, last wins), PHP's 128M default when unset, or -1
+    when configured unlimited. SEC-027 budgets real config."""
+    if re.fullmatch(r"\d+\.\d+\.\d+", version or ""):
+        files = [m.prefix(version) / "etc" / "php.ini"]
+        conf_d = m.prefix(version) / "etc" / "conf.d"
+    elif version:
+        files = [m.p(f"/etc/php/{version}/fpm/php.ini")]
+        conf_d = m.p(f"/etc/php/{version}/fpm/conf.d")
+    else:
+        return PHP_DEFAULT_MEMORY_LIMIT
+    if conf_d.is_dir():
+        files += sorted(conf_d.glob("*.ini"))
+    result = None
+    for ini in files:
+        try:
+            text = ini.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for value in re.findall(
+                r"^memory_limit\s*=\s*(-?\d+[KMGkmg]?)",
+                text, re.M):
+            parsed = parse_php_size(value)
+            if parsed is not None:
+                result = parsed
+    return PHP_DEFAULT_MEMORY_LIMIT if result is None else result
+
+
+def pool_child_bytes(m, entry):
+    """Worst-case RSS of one worker of this pool, or None when
+    unbounded (memory_limit=-1: RAM use unknown, fail closed)."""
+    limit = parse_php_size(entry.get("memory_limit"))
+    if limit is None:
+        limit = configured_memory_limit_bytes(
+            m, entry.get("version"))
+    if limit < 0:
+        return None
+    return max(FPM_CHILD_BYTES, limit + FPM_CHILD_OVERHEAD)
+
 
 
 def configured_opcache_mb(m, version):
@@ -5036,6 +5263,23 @@ def fpm_ram_budget(m, resources=None):
                or entry.get("max_children") is None]
     existing_children = sum(entry.get("max_children") or 0
                             for entry in pools)
+    # Per-pool worst-case worker RSS from configured
+    # memory_limit; unbounded pools make RAM use unknown.
+    child_sizes = []
+    committed_children = 0
+    for entry in pools:
+        size = pool_child_bytes(m, entry)
+        if size is None:
+            if entry["file"] not in unknown:
+                unknown.append(entry["file"])
+            size = PHP_DEFAULT_MEMORY_LIMIT + FPM_CHILD_OVERHEAD
+        child_sizes.append(size)
+        committed_children += (entry.get("max_children") or 0) * size
+    # Size assumed for added/migrated workers: never below the
+    # largest existing pool's worker or a default-limit worker.
+    child_bytes = max(
+        [PHP_DEFAULT_MEMORY_LIMIT + FPM_CHILD_OVERHEAD]
+        + child_sizes)
     masters = max(1, len(versions))
     # Share for a NEW master; existing masters count at their
     # configured value (never assumed to shrink).
@@ -5045,7 +5289,7 @@ def fpm_ram_budget(m, resources=None):
         value = configured_opcache_mb(m, version)
         configured[version] = value if value is not None \
             else int(opcache_mb)
-    committed = existing_children * FPM_CHILD_BYTES \
+    committed = committed_children \
         + sum(configured.values()) * MIB
     remaining = max(0, budget - committed)
     return {"total": total, "budget": budget, "pools": len(pools),
@@ -5056,8 +5300,10 @@ def fpm_ram_budget(m, resources=None):
             "unknown_pools": unknown,
             "available": res.get("effective_available"),
             "committed": committed, "remaining": remaining,
+            "child_bytes": child_bytes,
             "new_pool_max_children": min(
-                50, remaining // FPM_CHILD_BYTES)}
+                50, max(0, remaining - int(opcache_mb) * MIB)
+                // child_bytes)}
 
 
 def fpm_budget_gate(m, add_children=0, add_masters=0,
@@ -5075,7 +5321,7 @@ def fpm_budget_gate(m, add_children=0, add_masters=0,
             f"Refusing {what} (SEC-027): pool config unreadable or "
             "missing pm.max_children, RAM use unknown: "
             + ", ".join(info["unknown_pools"]), 3)
-    delta = add_children * FPM_CHILD_BYTES \
+    delta = add_children * info["child_bytes"] \
         + (add_masters * info["opcache_mb"]
            + add_opcache_mb) * MIB
     if info["committed"] + delta > info["budget"]:
@@ -7312,6 +7558,8 @@ def main(argv=None):
     except (AttributeError, ValueError):
         pass
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["_verify-scope"]:
+        return _verify_scope_main(argv[1:])
     # Language precedence: --lang > saved user config > en.
     lang = saved_lang() or "en"
     lang_explicit = False

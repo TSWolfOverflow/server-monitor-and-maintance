@@ -191,14 +191,19 @@ with `--confirm PRUNE`.
 - Builds run in a systemd cgroup scope (MemoryMax/High, swap 0,
   CPUQuota per job, TasksMax, IO weight/bandwidth, runtime cap,
   control-group kill) with polling as a supplementary layer.
-  Enforcement is verified via delegated controllers; without it
-  the build is refused unless `--allow-unconfined-build` is
-  passed explicitly. A supervisor kills the build tree if the
+  Enforcement is verified via delegated controllers and again
+  from inside the build scope itself (its own memory/cpu/pids/io
+  cgroup files must carry exactly the requested limits before
+  the build command runs); without proof the build is refused
+  unless `--allow-unconfined-build` is passed explicitly. A supervisor kills the build tree if the
   manager dies; `recover` stops the transaction build scope.
 - FPM workers/OPcache are granted only inside an aggregate RAM
   budget counting old + new versions, pool migration copies and
   configured OPcache, plus real available RAM after a service
-  reserve. No floor grants; running config is never auto-reduced.
+  reserve. Each worker is budgeted at its configured
+  `memory_limit` plus measured overhead (PHP default 128M, so
+  ~144 MiB), not a flat guess; `memory_limit=-1` pools fail
+  closed. No floor grants; running config is never auto-reduced.
 - Third-party APT sources/hooks BLOCK APT mutation until the
   operator confirms the exact finding set with
   `--confirm-third-party-apt TRUST-APT-<digest>` (shown in the

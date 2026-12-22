@@ -207,3 +207,145 @@ class Sec029Test(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AcceptanceFixTest(unittest.TestCase):
+    """2026-12-22 acceptance round: in-scope cgroup verification,
+    pivot_root per-arch, FPM budget from real memory_limit."""
+
+    def _scope_fixture(self, tmp, **overrides):
+        root = Path(tmp)
+        (root / "proc/self").mkdir(parents=True)
+        (root / "proc/self/cgroup").write_text(
+            "0::/system.slice/php-manager-build-abc.scope\n")
+        scope = root / "sys/fs/cgroup/system.slice" \
+            / "php-manager-build-abc.scope"
+        scope.mkdir(parents=True)
+        values = {
+            "memory.max": str(512 * pm.MIB),
+            "memory.high": str(int(512 * pm.MIB * 0.8)),
+            "memory.swap.max": "0",
+            "pids.max": "256",
+            "cpu.max": "100000 100000",
+            "io.max": "8:0 rbps=67108864 wbps=67108864",
+        }
+        values.update(overrides)
+        for name, value in values.items():
+            if value is not None:
+                (scope / name).write_text(value)
+        expected = {
+            "unit": "php-manager-build-abc.scope",
+            "memory_max": 512 * pm.MIB,
+            "memory_high": int(512 * pm.MIB * 0.8),
+            "memory_swap_max": 0,
+            "cpu_quota_percent": 100,
+            "tasks_max": 256,
+            "io_device": "8:0",
+            "io_bps": 64 * pm.MIB,
+        }
+        return root, expected
+
+    def _verify(self, root, expected):
+        return pm.verify_scope_limits(
+            expected,
+            cgroup_root=str(root / "sys/fs/cgroup"),
+            proc_cgroup=str(root / "proc/self/cgroup"))
+
+    def test_scope_verified_in_cgroup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, expected = self._scope_fixture(tmp)
+            self.assertEqual(self._verify(root, expected), [])
+
+    def test_scope_mismatch_and_missing_fail_closed(self):
+        for overrides in ({"memory.max": "max"},
+                          {"memory.swap.max": "max"},
+                          {"pids.max": "max"},
+                          {"cpu.max": "max 100000"},
+                          {"io.max": "8:0 rbps=max wbps=max"},
+                          {"memory.max": None}):
+            with tempfile.TemporaryDirectory() as tmp:
+                root, expected = self._scope_fixture(
+                    tmp, **overrides)
+                self.assertTrue(
+                    self._verify(root, expected), overrides)
+
+    def test_scope_wrong_unit_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, expected = self._scope_fixture(tmp)
+            expected["unit"] = "other.scope"
+            self.assertTrue(self._verify(root, expected))
+
+    def test_pivot_root_arch_map(self):
+        for arch, nr in (("x86_64", 155), ("aarch64", 41),
+                         ("armv7l", 218), ("riscv64", 41),
+                         ("ppc64le", 203), ("s390x", 217)):
+            self.assertIn(arch, pm.PIVOT_ROOT_ARCHES)
+            self.assertIn(f'"{arch}":{nr}', pm.ISOLATION_BOOTSTRAP)
+        self.assertNotIn("syscall(155", pm.ISOLATION_BOOTSTRAP)
+
+    def test_unknown_arch_refuses_isolation(self):
+        fx = Fixture(self)
+        with mock.patch("platform.machine",
+                        return_value="sparc64"):
+            with self.assertRaises(pm.ManagerError) as ctx:
+                pm.isolated_argv(fx.m, ["make"], "/tmp/w", "/tmp/w")
+        self.assertIn("SEC-029", str(ctx.exception))
+
+    def test_fpm_child_sized_from_memory_limit(self):
+        fx = Fixture(self)
+        pool = fx.root / "etc/php/8.3/fpm/pool.d/big.conf"
+        pool.write_text(
+            "[big]\nuser = www-data\n"
+            "listen = /run/php/big.sock\n"
+            "pm.max_children = 4\n"
+            "php_admin_value[memory_limit] = 256M\n")
+        info = pm.fpm_ram_budget(
+            fx.m, resources={"effective_total": 8192 * pm.MIB,
+                             "effective_available": 8192 * pm.MIB})
+        # 4 workers x (256+16) MiB must be inside committed.
+        self.assertGreaterEqual(
+            info["committed"], 4 * 272 * pm.MIB)
+        self.assertEqual(info["child_bytes"], 272 * pm.MIB)
+
+    def test_fpm_unlimited_memory_limit_fails_closed(self):
+        fx = Fixture(self)
+        pool = fx.root / "etc/php/8.3/fpm/pool.d/unlim.conf"
+        pool.write_text(
+            "[unlim]\nuser = www-data\n"
+            "listen = /run/php/unlim.sock\n"
+            "pm.max_children = 2\n"
+            "php_admin_value[memory_limit] = -1\n")
+        info = pm.fpm_ram_budget(
+            fx.m, resources={"effective_total": 8192 * pm.MIB,
+                             "effective_available": 8192 * pm.MIB})
+        self.assertTrue(any("unlim" in f
+                            for f in info["unknown_pools"]))
+        with self.assertRaises(pm.ManagerError):
+            pm.fpm_budget_gate(
+                fx.m, add_children=1, what="test",
+                resources={"effective_total": 8192 * pm.MIB,
+                           "effective_available": 8192 * pm.MIB})
+
+    def test_parse_php_size(self):
+        self.assertEqual(pm.parse_php_size("128M"), 128 * pm.MIB)
+        self.assertEqual(pm.parse_php_size("512K"), 512 * 1024)
+        self.assertEqual(pm.parse_php_size("-1"), -1)
+        self.assertIsNone(pm.parse_php_size("bogus"))
+
+
+class NewPoolSizingTest(unittest.TestCase):
+    def test_new_pool_leaves_room_for_opcache(self):
+        fx = Fixture(self)
+        with mock.patch.object(fx.m, "parse_pools",
+                               return_value=[]):
+            info = pm.fpm_ram_budget(
+                fx.m, resources={"effective_total": 2048 * pm.MIB,
+                                 "effective_available":
+                                 2048 * pm.MIB})
+            # budget 1024, OPcache share 256, child 144 -> 5
+            self.assertEqual(info["new_pool_max_children"], 5)
+            pm.fpm_budget_gate(
+                fx.m, add_children=info["new_pool_max_children"],
+                add_masters=1, what="test",
+                resources={"effective_total": 2048 * pm.MIB,
+                           "effective_available": 2048 * pm.MIB})

@@ -1,8 +1,14 @@
 # Server Monitor and Maintenance
 
-Bộ công cụ bảo trì Ubuntu + Nginx. Mục tiêu: nâng cấp PHP 8.5 từ mã nguồn chính thức, kiểm kê, bảo mật, hiệu năng và rollback.
+Bộ công cụ quản trị, giám sát, bảo mật, tối ưu và bảo trì máy chủ đa nền tảng. Không phụ thuộc duy nhất vào Ubuntu, Nginx hay PHP.
 
-## Bắt đầu
+## Kiến trúc
+
+Xem [kiến trúc modular](docs/architecture.md) và [ma trận hỗ trợ](docs/support-matrix.md). Tách adapter hệ điều hành, web server, module chức năng và profile triển khai. Chỉ chạy thao tác thay đổi trên tổ hợp đã xác minh tương thích.
+
+## Công cụ hiện có
+
+Ubuntu 24.04 + Nginx + PHP 8.5 (DRAFT, chưa nghiệm thu runtime):
 
 ```bash
 git clone https://github.com/TSWolfOverflow/server-monitor-and-maintance.git
@@ -10,10 +16,12 @@ cd server-monitor-and-maintance
 sudo bash scripts/ubuntu-nginx/php-audit.sh
 ```
 
-- [Hướng dẫn PHP 8.5 trên Ubuntu/Nginx](docs/ubuntu-nginx/php85.md)
+- [Hướng dẫn PHP 8.5](docs/ubuntu-nginx/php85.md)
 - [Kiểm kê PHP](scripts/ubuntu-nginx/php-audit.sh)
 - [Biên dịch PHP](scripts/ubuntu-nginx/php-build.sh)
 
-Không chạy trực tiếp trên production trước khi kiểm thử staging. Không tự động tắt PHP cũ, thay socket hay xóa package. Chọn bản stable 8.5 mới nhất và SHA-256 tại https://www.php.net/downloads.php; không hardcode phiên bản chưa xác minh. Không đưa log, .env, khóa hoặc cấu hình máy chủ vào repo công khai.
+Chọn bản stable 8.5 mới nhất và SHA-256 tại https://www.php.net/downloads.php.
 
-Trạng thái: bộ công cụ ban đầu, chưa nghiệm thu runtime trên máy chủ đích.
+## An toàn
+
+Audit chỉ đọc; không tự động tắt PHP cũ, đổi socket, xóa package. Kiểm thử staging, backup và xác minh rollback trước production. Không đưa log, .env, khóa hoặc cấu hình máy chủ thật lên repo công khai. Các nền tảng dự kiến chưa phải tính năng đã triển khai.

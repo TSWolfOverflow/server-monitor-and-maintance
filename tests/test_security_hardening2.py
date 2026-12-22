@@ -189,7 +189,7 @@ class TransactionScopeTest(unittest.TestCase):
 class SpaceAggregationTest(unittest.TestCase):
     def test_same_device_needs_are_summed(self):
         # Each need fits alone; together they do not (SEC-013).
-        free = 150 * 1024 * 1024
+        free = 360 * 1024 * 1024  # 256 MiB reserve policy
         with mock.patch.object(pm.shutil, "disk_usage",
                                return_value=mock.Mock(free=free)):
             pm.require_space_many([("/tmp", 40 * 1024 * 1024, "a")])

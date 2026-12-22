@@ -601,3 +601,55 @@ integration suites and 2/4 GiB cgroup-enforced build (host RAM
 occupied by other work, services inactive; still BLOCKED for
 Codex per acceptance runbook), reboot, production. Production
 GO is NOT claimed until the disposable-VM acceptance passes.
+
+## Live-server re-audit round (2026-12-22, later)
+
+Four adversarial audits (first-contact/read-only, mutation
+gates, install/cutover sequence, retire/rollback/resources)
+plus an independent diff review, ahead of a possible test on a
+real web server. Confirmed defects fixed with regressions
+(tests/test_live_server_audit.py):
+
+- Read-only first contact: discover/plan no longer create
+  state/backup dirs; non-root inventory no longer crashes on
+  the cron spool; garbage composer/marker/manifest/lang config
+  no longer crash; health ok computed from every check and
+  APT FPM runtime checked; --root // and /tmp/../ no longer
+  masquerade as sandbox; lang write atomic/O_NOFOLLOW, skipped
+  for read-only commands; backup --dry-run reports no id;
+  query timeouts; prune --keep >= 1.
+- Consumers: Apache (mod_php + proxy, Debian .load shapes),
+  wrapper scripts (1 level), systemd user units, timer/socket/
+  path, logrotate, certbot hooks, at jobs, /usr/local/bin,
+  running processes (own FPM excluded), TCP localhost pools,
+  $variable inside socket path fail-closed, php-cgi/libphp/
+  /usr/local/bin/phpX.Y refs.
+- Journal/rollback: rollback/backup refuse over a live
+  journal; recover --abandon (incl. corrupt-journal token)
+  keeps backups; drift list before rollback; restore space
+  counted from current tree + inode accounting + 256 MiB
+  reserve; nested journaled mutation refused.
+- Cutover: target FPM probed BEFORE nginx edit; same-branch
+  managed PHP never resolves to the APT socket/pool; duplicate
+  server blocks (80+443) all switch; switch-site idempotent
+  (bulk resume); bulk journals per site; create-site docroot
+  allowlist /var/www|/srv, non-empty/symlink refused, journal
+  scope narrowed from all of /var/www to nginx + exact docroot;
+  setup-fpm idempotent (no overwrite of tuned pools, no hard
+  restart when unchanged, multi-pool migration with per-pool
+  sockets, clear_env/listen settings preserved, stopped-master
+  budget gate); socket owner from nginx worker identity;
+  KillSignal=SIGQUIT; PECL .so replacement force-reloads FPM;
+  extension disable honest when loaded via other ini; tune
+  counts every pool incl. include files; switch-worker maps
+  php-fpm to the FPM binary and full socket path; ownership
+  preserved on rewrite; confirm tokens for retire disable and
+  extension disable; build RSS/pause follow descendants, CPU
+  quota capped on <=2 vCPU; retire disable stops socket unit
+  first.
+
+Evidence: unit 159 PASS (1 skipped under root), sandbox
+integration PASS. NOT_RUN: real-host integration, 2/4 GiB
+cgroup build, reboot, production (still BLOCKED, see runbook).
+Staged first-test plan: docs/live-server-test-checklist.md.
+Production GO is still NOT claimed.

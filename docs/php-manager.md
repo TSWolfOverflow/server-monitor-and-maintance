@@ -78,8 +78,9 @@ $M tune 8.6.1                           # security/performance profile
 $M backup && $M backups
 $M rollback <backup-id> --confirm ROLLBACK-<backup-id>
 $M recover                   # finish recovering an interrupted rollback
+# wedged journal escape (backups kept): recover --abandon --confirm ABANDON-<tx12>
 $M retire 8.3.6 --policy keep
-$M retire 8.3.6 --policy disable        # FPM off, CLI binary stays
+$M retire 8.3.6 --policy disable --confirm DISABLE-8.3.6  # FPM off, CLI stays
 $M retire 8.3.6 --policy remove --confirm REMOVE-8.3.6 --allow-apt-remove
 $M health
 $M --dry-run install --branch 8.6       # print plan, change nothing

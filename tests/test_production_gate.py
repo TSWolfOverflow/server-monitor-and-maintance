@@ -254,7 +254,7 @@ class RollbackJournalTest(unittest.TestCase):
                   ).read_text()
         interactive = source[source.index("def interactive(m):"):
                              source.index("def build_parser")]
-        for label in ("switch-cli", "switch-sites", "switch-site",
+        for label in ("switch-cli", "switch-site",
                       "switch-worker", "extension", "pecl", "tune",
                       "retire"):
             self.assertIn(f'journaled_mutation(m, "{label}")',

@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Regression tests: live-server re-audit round (2026-12-22).
+
+First-contact/read-only safety, mutation gates, cutover sequence,
+retire/rollback/resource defects found by adversarial audit before
+testing on a real web server.
+"""
+import importlib.util
+import io
+import json
+import os
+import sys
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+SPEC = importlib.util.spec_from_file_location(
+    "php_manager", ROOT / "scripts/ubuntu-nginx/php-manager.py")
+pm = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(pm)
+sys.path.insert(0, str(ROOT / "tests"))
+from test_php_manager import Fixture  # noqa: E402
+
+
+class FirstContactTest(unittest.TestCase):
+    def test_root_escape_is_not_sandbox(self):
+        self.assertFalse(pm.Manager(root="//").sandbox)
+        self.assertFalse(pm.Manager(root="/tmp/../").sandbox)
+        self.assertTrue(pm.Manager(root="/tmp/some-root").sandbox)
+
+    def test_saved_lang_garbage_no_crash(self):
+        fx = Fixture(self)
+        cfg = fx.root / "config/php-manager"
+        cfg.mkdir(parents=True)
+        (cfg / "config.json").write_text("[]")
+        with mock.patch.dict(os.environ,
+                             {"XDG_CONFIG_HOME": str(fx.root / "config")}):
+            if os.geteuid() == 0:
+                self.skipTest("root ignores XDG by design")
+            self.assertIsNone(pm.saved_lang())
+
+    def test_discover_does_not_create_state_dirs(self):
+        fx = Fixture(self)
+        rows = [{"branch": "8.5", "version": "8.5.1",
+                 "sha256": "a" * 64, "date": "", "supported": True}]
+        with mock.patch.object(pm, "fetch_json", return_value={}), \
+                mock.patch.object(pm, "parse_active", return_value=rows):
+            fx.m.discover()
+        self.assertFalse(fx.m.state_dir.exists())
+        self.assertFalse(fx.m.backup_root.exists())
+
+    def test_composer_and_marker_garbage_no_crash(self):
+        fx = Fixture(self)
+        (fx.root / "var/www/example/composer.json").write_text("[]")
+        marker = fx.root / "opt/php-8.5.1/.php-manager.json"
+        if marker.exists():
+            marker.write_text("[]")
+        sites = fx.m.parse_sites()
+        self.assertTrue(sites)
+        rows = fx.m.installed()
+        self.assertTrue(any(r["kind"] == "unknown" for r in rows))
+
+    def test_health_unknown_install_not_ok(self):
+        fx = Fixture(self)
+        report = pm.health(fx.m)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["ok"],
+                         all(c["ok"] for c in report["checks"]))
+
+    def test_prune_keep_zero_refused(self):
+        fx = Fixture(self)
+        with self.assertRaises(pm.ManagerError):
+            pm.prune_backups(fx.m, keep=0, confirm="PRUNE")
+        with self.assertRaises(pm.ManagerError):
+            pm.prune_backups(fx.m, keep=-1, confirm="PRUNE")
+
+    def test_backup_dry_run_reports_no_id(self):
+        fx = Fixture(self)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = pm.main(["--root", str(fx.root), "--dry-run",
+                            "backup", "--json"])
+        self.assertEqual(code, 0)
+        self.assertIsNone(json.loads(out.getvalue())["id"])
+
+
+class ConsumerBlindSpotTest(unittest.TestCase):
+    def test_php_refs_more_shapes(self):
+        self.assertIn("8.3", pm.php_refs("/usr/local/bin/php8.3 x"))
+        self.assertIn("8.3", pm.php_refs("/usr/bin/php-cgi8.3"))
+        self.assertIn("8.3", pm.php_refs("LoadModule libphp8.3.so"))
+
+    def test_variable_inside_socket_unknown(self):
+        fx = Fixture(self)
+        site = fx.root / "etc/nginx/sites-available/vsock.test"
+        site.write_text(
+            "server { server_name vsock.test; root /var/www/x;\n"
+            " set $v 8.3;\n"
+            " location / { fastcgi_pass "
+            "unix:/run/php/php$v-fpm.sock; } }\n")
+        (fx.root / "etc/nginx/sites-enabled/vsock.test").symlink_to(site)
+        consumers = fx.m.consumers_of("8.3.6")
+        self.assertTrue(any("vsock" in c for c in consumers),
+                        consumers)
+
+    def test_tcp_localhost_consumer(self):
+        fx = Fixture(self)
+        pool = fx.root / "etc/php/8.3/fpm/pool.d/www.conf"
+        pool.write_text(pool.read_text().replace(
+            "listen = /run/php/php8.3-fpm.sock", "listen = 9000"))
+        site = fx.root / "etc/nginx/sites-available/tcp.test"
+        site.write_text(
+            "server { server_name tcp.test; root /var/www/x;\n"
+            " location / { fastcgi_pass localhost:9000; } }\n")
+        (fx.root / "etc/nginx/sites-enabled/tcp.test").symlink_to(site)
+        consumers = fx.m.consumers_of("8.3.6")
+        self.assertTrue(any("tcp.test" in c for c in consumers),
+                        consumers)
+
+    def test_apache_and_wrapper_and_logrotate(self):
+        fx = Fixture(self)
+        apache = fx.root / "etc/apache2/sites-enabled"
+        apache.mkdir(parents=True)
+        (apache / "a.conf").write_text(
+            "<VirtualHost *:80>\n SetHandler "
+            '"proxy:unix:/run/php/php8.3-fpm.sock|fcgi://localhost"\n'
+            "</VirtualHost>\n")
+        app = fx.root / "opt/app"
+        app.mkdir(parents=True, exist_ok=True)
+        (app / "run.sh").write_text("#!/bin/sh\nexec php8.3 worker.php\n")
+        unit = fx.root / "etc/systemd/system/wrapped.service"
+        unit.write_text("[Service]\nExecStart=/opt/app/run.sh\n")
+        logrotate = fx.root / "etc/logrotate.d"
+        logrotate.mkdir(parents=True, exist_ok=True)
+        (logrotate / "app").write_text(
+            "/var/log/app.log { postrotate\n php8.3 /x.php\n"
+            " endscript }\n")
+        consumers = " ".join(fx.m.consumers_of("8.3.6"))
+        self.assertIn("apache:", consumers)
+        self.assertIn("wrapped.service", consumers)
+        self.assertIn("logrotate", consumers)
+
+
+class JournalGateTest(unittest.TestCase):
+    def test_rollback_refuses_over_live_journal(self):
+        fx = Fixture(self)
+        backup = pm.Backup(fx.m, "manual")
+        backup.snapshot(fx.root / "etc/nginx/nginx.conf")
+        backup_id = backup.save()
+        pre = pm.Backup(fx.m, "pre-rollback")
+        pre.snapshot(fx.root / "etc/nginx/nginx.conf")
+        pre_id = pre.save()
+        fx.m.ensure_state_dirs()
+        fx.m.write_journal({
+            "schema": 1, "kind": "rollback-journal",
+            "transaction_id": "a" * 32,
+            "recovery_transaction_id": None,
+            "backup_id": backup_id, "pre_rollback_id": pre_id,
+            "transaction_kind": "mutation",
+            "host_id": pm.host_identity(fx.m),
+            "phase": "mutation-pending", "pid": os.getpid(),
+            "created_at": "2026-12-22T00:00:00+00:00"})
+        with self.assertRaises(pm.ManagerError):
+            pm.restore_backup(fx.m, backup_id)
+        # Controlled abandon: wrong confirm refused, right works,
+        # backup kept.
+        with self.assertRaises(pm.ManagerError):
+            pm.abandon_journal(fx.m, confirm="ABANDON-nope")
+        pm.abandon_journal(fx.m, confirm="ABANDON-" + "a" * 12)
+        self.assertFalse(fx.m.journal_path.exists())
+        self.assertTrue((fx.m.backup_root / backup_id).is_dir())
+
+
+class CutoverTest(unittest.TestCase):
+    def test_same_branch_managed_socket_not_apt(self):
+        fx = Fixture(self)
+        # Managed 8.3.38 beside APT 8.3 (fixture pool www).
+        prefix = fx.root / "opt/php-8.3.38/etc/pool.d"
+        prefix.mkdir(parents=True)
+        (prefix / "www.conf").write_text(
+            "[www]\nuser = www-data\ngroup = www-data\n"
+            "listen = /run/php-src-8.3.38/fpm.sock\n"
+            "pm.max_children = 5\n")
+        (fx.root / "opt/php-8.3.38/.php-manager.json").write_text(
+            json.dumps({"version": "8.3.38"}))
+        self.assertEqual(fx.m.socket_path("8.3.38"),
+                         "/run/php-src-8.3.38/fpm.sock")
+        self.assertEqual(fx.m.pool_entry("8.3.38", "www")["version"],
+                         "8.3.38")
+
+    def test_duplicate_blocks_both_switched(self):
+        fx = Fixture(self)
+        site = fx.root / "etc/nginx/sites-available/dup.test"
+        site.write_text(
+            "server { listen 80; server_name dup.test;\n"
+            " root /var/www/x; location ~ \\.php$ { fastcgi_pass "
+            "unix:/run/php/php8.3-fpm.sock; } }\n"
+            "server { listen 443 ssl; server_name dup.test;\n"
+            " root /var/www/x; location ~ \\.php$ { fastcgi_pass "
+            "unix:/run/php/php8.3-fpm.sock; } }\n")
+        (fx.root / "etc/nginx/sites-enabled/dup.test").symlink_to(site)
+        pm.switch_site(fx.m, "dup.test", "8.5.1", allow_missing=True)
+        text = site.read_text()
+        self.assertNotIn("php8.3-fpm.sock", text)
+        self.assertEqual(text.count("php-src-8.5.1"), 2)
+
+    def test_create_site_docroot_guards(self):
+        fx = Fixture(self)
+        with self.assertRaises(pm.ManagerError):
+            pm.create_site(fx.m, "x.test", "/home/deploy/app",
+                           8080, "8.5.1")
+        docroot = fx.root / "var/www/live"
+        docroot.mkdir(parents=True)
+        (docroot / "index.php").write_text("<?php // live app")
+        with self.assertRaises(pm.ManagerError):
+            pm.create_site(fx.m, "y.test", "/var/www/live",
+                           8080, "8.5.1")
+
+    def test_setup_fpm_no_overwrite_and_multi_pool(self):
+        fx = Fixture(self)
+        # Multi-pool APT source with clear_env=no preserved.
+        pool = fx.root / "etc/php/8.3/fpm/pool.d/www.conf"
+        pool.write_text(
+            "[www]\nuser = alice\ngroup = alice\n"
+            "listen = /run/php/php8.3-fpm.sock\npm.max_children = 5\n"
+            "clear_env = no\n"
+            "[api]\nuser = bob\ngroup = bob\n"
+            "listen = /run/php/php8.3-fpm-api.sock\n"
+            "pm.max_children = 3\nclear_env = no\n")
+        pm.setup_fpm(fx.m, "8.5.1", pools_from="8.3.6", start=False)
+        migrated = (fx.root / "opt/php-8.5.1/etc/pool.d/www.conf") \
+            .read_text()
+        self.assertIn("/run/php-src-8.5.1/fpm.sock", migrated)
+        self.assertIn("/run/php-src-8.5.1/api.sock", migrated)
+        self.assertIn("clear_env = no", migrated)
+        # Second setup must not overwrite admin-tuned target pool.
+        target = fx.root / "opt/php-8.5.1/etc/pool.d/www.conf"
+        tuned = migrated.replace("pm.max_children = 5",
+                                 "pm.max_children = 2")
+        target.write_text(tuned)
+        pm.setup_fpm(fx.m, "8.5.1", pools_from="8.3.6", start=False)
+        self.assertEqual(target.read_text(), tuned)
+
+    def test_switch_worker_fpm_mapping(self):
+        fx = Fixture(self)
+        unit = fx.root / "etc/systemd/system/fpmw.service"
+        unit.write_text(
+            "[Service]\nExecStart=/usr/sbin/php-fpm8.3 "
+            "--nodaemonize\nEnvironment=SOCK="
+            "/run/php/php8.3-fpm.sock\n")
+        pm.switch_worker(fx.m, str(unit), "8.5.1",
+                         allow_missing=True)
+        text = unit.read_text()
+        self.assertIn("sbin/php-fpm", text)
+        self.assertNotIn("bin/php --nodaemonize", text)
+        self.assertIn("/run/php-src-8.5.1/fpm.sock", text)
+
+    def test_tune_counts_every_pool(self):
+        fx = Fixture(self)
+        pool = fx.root / "etc/php/8.3/fpm/pool.d/www.conf"
+        pool.write_text(
+            "[www]\nuser = www-data\ngroup = www-data\n"
+            "listen = /run/php/php8.3-fpm.sock\npm.max_children = 2\n"
+            "[api]\nuser = www-data\ngroup = www-data\n"
+            "listen = /run/php/php8.3-fpm-api.sock\n"
+            "pm.max_children = 2\n"
+            "[third]\nuser = www-data\ngroup = www-data\n"
+            "listen = /run/php/php8.3-fpm-third.sock\n"
+            "pm.max_children = 2\n")
+        captured = {}
+        with mock.patch.object(
+                pm, "fpm_budget_gate",
+                side_effect=lambda m, **kw: captured.update(kw)), \
+                mock.patch.object(pm, "restart_fpm"):
+            pm.apply_tune(fx.m, "8.3.6", max_children=10)
+        self.assertEqual(captured["add_children"], 24)
+
+    def test_write_preserves_ownership(self):
+        if os.geteuid() != 0:
+            self.skipTest("needs root to chown fixture")
+        fx = Fixture(self)
+        target = fx.root / "etc/cron.d/app"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("old\n")
+        os.chown(target, 1000, 1000)
+        fx.m.write_system_file(target, "new\n", 0o600)
+        info = target.stat()
+        self.assertEqual((info.st_uid, info.st_gid), (1000, 1000))
+
+
+class ExtensionHonestyTest(unittest.TestCase):
+    def test_disable_loaded_without_ini_refused(self):
+        fx = Fixture(self)
+        with mock.patch.object(fx.m, "extensions",
+                               return_value=["redis"]):
+            with self.assertRaises(pm.ManagerError):
+                pm.set_extension(fx.m, "8.5.1", "redis", False)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class ReviewRoundTest(unittest.TestCase):
+    def test_running_consumer_excludes_own_fpm(self):
+        self.assertFalse(pm.running_consumer_match(
+            "php-fpm: master process "
+            "(/etc/php/8.3/fpm/php-fpm.conf)", "8.3.6"))
+        self.assertFalse(pm.running_consumer_match(
+            "php-fpm: pool www", "8.3.6"))
+        self.assertFalse(pm.running_consumer_match(
+            "tail -f /var/log/php8.3-fpm.log", "8.3.6"))
+        self.assertTrue(pm.running_consumer_match(
+            "/usr/bin/php8.3 /var/www/artisan queue:work", "8.3.6"))
+        self.assertTrue(pm.running_consumer_match(
+            "php8.3 worker.php", "8.3.6"))
+
+    def test_switch_site_idempotent_and_bulk_resume(self):
+        fx = Fixture(self)
+        pm.switch_site(fx.m, "example.test", "8.5.1",
+                       allow_missing=True)
+        # Second switch is a no-op success, bulk can resume.
+        self.assertIsNone(pm.switch_site(
+            fx.m, "example.test", "8.5.1", allow_missing=True))
+
+    def test_apache_mod_php_debian_shape(self):
+        fx = Fixture(self)
+        mods = fx.root / "etc/apache2/mods-enabled"
+        mods.mkdir(parents=True)
+        (mods / "php8.3.load").write_text(
+            "LoadModule php_module "
+            "/usr/lib/apache2/modules/libphp8.3.so\n")
+        sites = fx.root / "etc/apache2/sites-enabled"
+        sites.mkdir(parents=True)
+        (sites / "a.conf").write_text(
+            "<FilesMatch \\.php$>\n SetHandler "
+            "application/x-httpd-php\n</FilesMatch>\n")
+        consumers = " ".join(fx.m.consumers_of("8.3.6"))
+        self.assertIn("apache:", consumers)
+
+    def test_abandon_corrupt_journal(self):
+        fx = Fixture(self)
+        # Same module instance as abandon_journal (Fixture loads
+        # its own copy of the module).
+        m = pm.Manager(root=str(fx.root))
+        m.ensure_state_dirs()
+        m.journal_path.write_text("{corrupt")
+        m.journal_path.chmod(0o600)
+        with self.assertRaises(pm.ManagerError):
+            pm.abandon_journal(m, confirm="ABANDON-nope")
+        pm.abandon_journal(m, confirm="ABANDON-CORRUPT-JOURNAL")
+        self.assertFalse(m.journal_path.exists())

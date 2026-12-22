@@ -114,24 +114,51 @@ def load_catalogs():
 
 
 def user_config_path():
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    # Root never follows XDG_CONFIG_HOME (a poisoned env must not
+    # redirect a root write); relative XDG is invalid per spec.
+    base = None
+    if os.geteuid() != 0:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if xdg and Path(xdg).is_absolute():
+            base = xdg
+    if base is None:
+        base = str(Path.home() / ".config")
     return Path(base) / "php-manager" / "config.json"
 
 
 def saved_lang():
     try:
         data = json.loads(user_config_path().read_text(encoding="utf-8"))
-        if data.get("lang") in ("en", "vi"):
+        if isinstance(data, dict) and data.get("lang") in ("en", "vi"):
             return data["lang"]
-    except (OSError, ValueError):
+    except Exception:
         pass
     return None
 
 
 def save_lang(lang):
-    path = user_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"lang": lang}) + "\n", encoding="utf-8")
+    """Best-effort preference write: atomic, O_NOFOLLOW, 0600,
+    never raises into a command (live-server first contact)."""
+    try:
+        path = user_config_path()
+        if path.parent.is_symlink():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
+                                        prefix=".config-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"lang": lang}) + "\n")
+            if path.is_symlink():
+                Path(tmp_name).unlink(missing_ok=True)
+                return
+            os.replace(tmp_name, path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+    except Exception:
+        pass
 
 
 def _release(branch, version, item, supported):
@@ -385,18 +412,30 @@ def require_space_many(items):
     (build + stage + backup + rollback can coexist on one device), then
     fail closed before mutation. Items: (path, bytes, label)."""
     by_device = {}
-    for path, needed, label in items:
-        if not needed:
+    for item in items:
+        path, needed, label = item[:3]
+        inodes = item[3] if len(item) > 3 else 0
+        if not needed and not inodes:
             continue
         probe = _space_probe(path)
         device = probe.stat().st_dev
         slot = by_device.setdefault(
-            device, {"probe": probe, "needed": 0, "labels": []})
-        slot["needed"] += int(needed)
+            device, {"probe": probe, "needed": 0, "inodes": 0,
+                     "labels": []})
+        slot["needed"] += int(needed or 0)
+        slot["inodes"] += int(inodes or 0)
         slot["labels"].append(label)
-    reserve = 64 * 1024 * 1024
+    reserve = DISK_RESERVE_MIN
     for slot in by_device.values():
         free = shutil.disk_usage(slot["probe"]).free
+        free_inodes = os.statvfs(slot["probe"]).f_favail
+        if slot["inodes"] and free_inodes \
+                and free_inodes < slot["inodes"] + 4096:
+            raise ManagerError(
+                "Insufficient free inodes for "
+                + ", ".join(slot["labels"])
+                + f": need {slot['inodes'] + 4096}, have "
+                f"{free_inodes} on {slot['probe']}", 3)
         if free < slot["needed"] + reserve:
             raise ManagerError(
                 "Insufficient disk space for "
@@ -643,7 +682,11 @@ def resource_budget(resources=None, peak_bytes=BUILD_PEAK_BYTES,
     return {"ok": True, "jobs": jobs, "resources": res,
             "reserve": reserve, "usable": usable, "capped": capped,
             "memory_max": memory_max,
-            "cpu_quota_percent": jobs * 100,
+            # On <=2 vCPU a 100% quota is the whole machine;
+            # cap build CPU so the live website keeps headroom.
+            "cpu_quota_percent": min(
+                jobs * 100,
+                50 if res.get("cpus_effective", 99) <= 2 else 10000),
             "tasks_max": max(256, 128 * jobs)}
 
 
@@ -856,7 +899,8 @@ def restore_path_allowed(manager, path):
     allowed = ("/etc/nginx/", "/etc/php/", "/etc/supervisor/",
                "/etc/cron.d/", "/etc/cron.hourly/",
                "/etc/cron.daily/", "/etc/cron.weekly/",
-               "/etc/cron.monthly/", "/var/www/", "/opt/php-",
+               "/etc/cron.monthly/", "/var/www/", "/srv/",
+               "/opt/php-",
                "/var/spool/cron/crontabs/",
                "/etc/systemd/system/")
     if not (rel.startswith(allowed)
@@ -1137,7 +1181,10 @@ def chmod_dir_no_follow(path, mode):
 
 class Manager:
     def __init__(self, root="/", lang="en", dry_run=False):
-        self.root = Path(root)
+        # Resolve first: --root // or /tmp/../ or a symlink to /
+        # must not masquerade as a sandbox while writing the
+        # real system (live-server audit).
+        self.root = Path(root).resolve(strict=False)
         self.sandbox = str(self.root) != "/"
         self.lang = lang
         self.catalogs = load_catalogs()
@@ -1146,8 +1193,7 @@ class Manager:
         self.commands_run = []  # for tests / audit, argv only, no secrets
         # SEC-026..029 operator confirmations (explicit flags only).
         self.allow_unconfined_build = False
-        self.apt_trust_token = os.environ.get(
-            "PHP_MANAGER_APT_TRUST_TOKEN")
+        self.apt_trust_token = None  # explicit flag/typed only
         self.interactive = False
         self._apt_trust_ok = False
         self._apt_trust_digest = None
@@ -1185,11 +1231,18 @@ class Manager:
         # SEC-021: a named pool resolves through its real pool
         # config (managed or APT); never silently fall back to the
         # www pool, which would break per-site isolation.
-        for entry in self.parse_pools():
+        pools = self.parse_pools()
+        # Exact version first: managed 8.3.38 must never resolve
+        # to the APT 8.3 pool/socket of the same branch.
+        for entry in pools:
             if entry["name"] == pool and entry["listen"] \
-                    and entry["version"] in (version,
-                                             branch_of(version)):
+                    and entry["version"] == version:
                 return entry["listen"]
+        if not self.is_managed(version):
+            for entry in pools:
+                if entry["name"] == pool and entry["listen"] \
+                        and entry["version"] == branch_of(version):
+                    return entry["listen"]
         if self.is_managed(version):
             if pool == "www":
                 return f"/run/php-src-{version}/fpm.sock"
@@ -1206,10 +1259,15 @@ class Manager:
         return None
 
     def pool_entry(self, version, pool):
-        for entry in self.parse_pools():
-            if entry["name"] == pool and entry["version"] in (
-                    version, branch_of(version)):
+        pools = self.parse_pools()
+        for entry in pools:
+            if entry["name"] == pool and entry["version"] == version:
                 return entry
+        if not self.is_managed(version):
+            for entry in pools:
+                if entry["name"] == pool and entry["version"] == \
+                        branch_of(version):
+                    return entry
         return None
 
     def unit_name(self, version):
@@ -1293,10 +1351,33 @@ class Manager:
             print(f"  [dry-run] write {path}")
             return
         self.require_root_for_mutation()
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # Ancestor symlink in config trees: snapshot captures the
+        # link, not the target content, so rollback could not undo
+        # the write. Refuse there; docroot trees may legitimately
+        # be symlinked (/var/www -> /mnt/data).
+        rel = _rel_path(self, path) if is_within(path, self.root) \
+            else str(path)
+        if rel.startswith(("/etc/", "/opt/php-",
+                           "/var/spool/cron/")):
+            cursor = self.root
+            for part in Path(rel).parts[1:-1]:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise ManagerError(
+                        "Refusing write through symlinked config "
+                        f"dir: {cursor}", 4)
+        # Create missing parents with explicit mode (umask must
+        # not decide: 0777 or untraversable 0700 both break live
+        # sites); chmod only dirs created here.
+        missing = []
+        cursor = path.parent
+        while not cursor.exists():
+            missing.append(cursor)
+            cursor = cursor.parent
+        for directory in reversed(missing):
+            directory.mkdir()
+            chmod_dir_no_follow(directory, 0o755)
         if path.parent.is_symlink() and not self.sandbox:
-            # Writing through a symlinked system dir is how a planted
-            # link redirects a privileged write; refuse on real hosts.
             raise ManagerError(
                 f"Refusing write through symlinked dir: {path.parent}", 4)
         fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
@@ -1307,6 +1388,15 @@ class Manager:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.chmod(tmp_name, mode)
+            # Preserve ownership of the file being replaced
+            # (spool crontab, deploy-owned vhost): os.replace
+            # otherwise silently turns it root:root.
+            try:
+                info = path.lstat()
+                if not stat.S_ISLNK(info.st_mode):
+                    os.chown(tmp_name, info.st_uid, info.st_gid)
+            except OSError:
+                pass
             # SEC-014: verify bytes before the atomic replace.
             if Path(tmp_name).read_bytes() != content.encode("utf-8"):
                 raise ManagerError(
@@ -1616,7 +1706,8 @@ class Manager:
     def os_release(self):
         data = {}
         try:
-            for line in self.p("/etc/os-release").read_text().splitlines():
+            for line in self.p("/etc/os-release").read_text(
+                    encoding="utf-8", errors="replace").splitlines():
                 if "=" in line:
                     key, value = line.split("=", 1)
                     data[key] = value.strip().strip('"')
@@ -1643,7 +1734,7 @@ class Manager:
         if self.sandbox:
             return False
         result = self.run(["systemctl", "is-system-running"],
-                          check=False, capture=True)
+                          check=False, capture=True, timeout=10)
         return result.stdout.strip() in ("running", "degraded")
 
     def preflight_mutating(self, need_nginx=False, need_systemd=False):
@@ -1732,15 +1823,19 @@ class Manager:
             try:
                 rows, queried = self.discover(offline=True)
                 print(f"Warning: php.net unreachable ({exc}); using "
-                      f"discovery cache from {queried}")
+                      f"discovery cache from {queried}",
+                      file=sys.stderr)
                 return rows, queried
             except ManagerError:
                 raise ManagerError(
                     self.t("err_discovery", error=str(exc)), 5)
         queried = datetime.now(timezone.utc).isoformat()
-        if not self.dry_run and (self.sandbox or os.geteuid() == 0):
+        # Read-only command: never create state/backup dirs on a
+        # live server just to cache discovery. Cache only into an
+        # existing, safe state dir, best-effort.
+        if not self.dry_run and self.state_dir.is_dir() \
+                and not self.state_dir.is_symlink():
             try:
-                self.ensure_state_dirs()
                 if not cache.is_symlink():
                     fd, tmp_name = tempfile.mkstemp(
                         dir=str(cache.parent), prefix=".discovery-")
@@ -1749,7 +1844,7 @@ class Manager:
                             {"queried_at": queried, "releases": rows},
                             indent=2))
                     os.replace(tmp_name, cache)
-            except OSError:
+            except (OSError, ManagerError):
                 pass
         return rows, queried
 
@@ -1889,7 +1984,8 @@ class Manager:
                                     != str(digest).lower():
                                 raise ValueError(
                                     f"binary hash mismatch {rel}")
-                    except (OSError, ValueError, KeyError):
+                    except (OSError, ValueError, KeyError, TypeError,
+                            AttributeError):
                         rows.append({"version": prefix.name[4:],
                                      "kind": "unknown",
                                      "binary": str(binary),
@@ -1944,7 +2040,7 @@ class Manager:
             link = self.p("/etc/alternatives/php")
             return os.readlink(link) if link.is_symlink() else None
         result = self.run(["update-alternatives", "--query", "php"],
-                          check=False, capture=True)
+                          check=False, capture=True, timeout=10)
         for line in result.stdout.splitlines():
             if line.startswith("Value:"):
                 return line.split(":", 1)[1].strip()
@@ -1956,7 +2052,7 @@ class Manager:
             return {"target": self.alternatives_target(),
                     "mode": "manual", "priority": 100}
         result = self.run(["update-alternatives", "--query", "php"],
-                          check=False, capture=True)
+                          check=False, capture=True, timeout=10)
         target = mode = None
         priority = None
         current_alt = None
@@ -2263,9 +2359,13 @@ class Manager:
         if main.exists() or main.is_symlink():
             visit(main, 0)
         else:
-            # No nginx.conf: fall back to the conventional dirs,
-            # but mark unknown so retire fails closed.
-            unknowns.append("nginx.conf not found")
+            # No nginx.conf: fall back to the conventional dirs.
+            # Unknown (fail closed) only when Nginx is actually
+            # present; a CLI-only/Apache-only host must not be
+            # blocked forever by a missing nginx.conf.
+            if prefix.is_dir() or (not self.sandbox
+                                   and shutil.which("nginx")):
+                unknowns.append("nginx.conf not found")
             for base in (prefix / "sites-enabled",
                          prefix / "conf.d"):
                 if base.is_dir():
@@ -2321,8 +2421,15 @@ class Manager:
                                 f"fastcgi_pass {target}")
                             continue
                         target = resolved.strip()
+                    if "$" in target:
+                        # e.g. unix:/run/php/php$v-fpm.sock: the
+                        # version is data-dependent; fail closed.
+                        site_unknown.append(
+                            f"fastcgi_pass {target}")
+                        continue
                     if target.startswith("unix:") or re.fullmatch(
-                            r"[\w.-]+:\d+", target):
+                            r"[\w.-]+:\d+|\[[0-9a-fA-F:]+\]:\d+",
+                            target):
                         passes.append(target)
                     elif target in upstreams:
                         for server in upstreams[target]:
@@ -2343,10 +2450,12 @@ class Manager:
                     composer = self.p(docroot) / "composer.json"
                     try:
                         data = json.loads(
-                            composer.read_text(encoding="utf-8"))
-                        composer_php = (data.get("require")
-                                        or {}).get("php")
-                    except (OSError, ValueError):
+                            composer.read_text(encoding="utf-8",
+                                               errors="replace"))
+                        if isinstance(data, dict) and isinstance(
+                                data.get("require"), dict):
+                            composer_php = data["require"].get("php")
+                    except (OSError, ValueError, TypeError):
                         pass
                 sites.append({"file": str(real),
                               "real_file": str(real),
@@ -2375,6 +2484,50 @@ class Manager:
                 and f.name != "nginx.service"]
             locations += [(f, "systemd") for f in sorted(
                 systemd_dir.glob("*.service.d/*.conf"))]
+            for pattern in ("*.timer", "*.socket", "*.path",
+                            "*.timer.d/*.conf", "*.socket.d/*.conf"):
+                locations += [(f, "systemd") for f in sorted(
+                    systemd_dir.glob(pattern))]
+        for user_dir in (self.p("/etc/systemd/user"),
+                         self.p("/usr/lib/systemd/user")):
+            if user_dir.is_dir():
+                locations += [(f, "systemd-user") for f in sorted(
+                    user_dir.glob("*.service"))]
+                locations += [(f, "systemd-user") for f in sorted(
+                    user_dir.glob("*.service.d/*.conf"))]
+        # Per-user units under home dirs (bounded scan).
+        home = self.p("/home")
+        if home.is_dir():
+            try:
+                homes = sorted(home.iterdir())[:200]
+            except OSError:
+                homes = []
+            for user_home in homes:
+                unit_dir = user_home / ".config/systemd/user"
+                if unit_dir.is_dir():
+                    try:
+                        locations += [
+                            (f, "systemd-user") for f in sorted(
+                                unit_dir.glob("*.service"))]
+                    except OSError:
+                        locations.append((unit_dir, "systemd-user"))
+        for extra_dir, kind in (
+                ("/etc/logrotate.d", "logrotate"),
+                ("/etc/letsencrypt/renewal-hooks", "certbot-hook"),
+                ("/var/spool/cron/atjobs", "at"),
+                ("/usr/local/bin", "local-bin"),
+                ("/usr/local/sbin", "local-bin")):
+            directory = self.p(extra_dir)
+            if not directory.is_dir():
+                continue
+            try:
+                found = sorted(directory.rglob("*")) \
+                    if kind == "certbot-hook" else sorted(
+                        directory.iterdir())
+            except OSError:
+                locations.append((directory, kind))
+                continue
+            locations += [(f, kind) for f in found if f.is_file()]
         supervisor = self.p("/etc/supervisor")
         if supervisor.is_dir():
             locations += [(f, "supervisor") for f in sorted(
@@ -2403,22 +2556,32 @@ class Manager:
                          "cron.weekly", "cron.monthly"):
             directory = self.p(f"/etc/{cron_dir}")
             if directory.is_dir():
-                locations += [(f, "cron") for f in sorted(
-                    directory.iterdir()) if f.is_file()]
+                try:
+                    locations += [(f, "cron") for f in sorted(
+                        directory.iterdir()) if f.is_file()]
+                except OSError:
+                    locations.append((directory, "cron"))
         for extra in (self.p("/etc/crontab"),
                       self.p("/etc/anacrontab")):
             if extra.exists():
                 locations.append((extra, "cron"))
         spool = self.p("/var/spool/cron/crontabs")
         if spool.is_dir():
-            locations += [(f, "cron") for f in sorted(
-                spool.iterdir()) if f.is_file()]
+            try:
+                locations += [(f, "cron") for f in sorted(
+                    spool.iterdir()) if f.is_file()]
+            except OSError:
+                # Ubuntu spool is 1730 root:crontab: non-root
+                # inventory must report unknown, not crash.
+                locations.append((spool, "cron"))
         seen = set()
         for path, kind in locations:
             if str(path) in seen:
                 continue
             seen.add(str(path))
             try:
+                if path.is_dir() or path.stat().st_size > 4 * MIB:
+                    raise OSError("unreadable or oversized worker file")
                 text = path.read_text(encoding="utf-8",
                                       errors="replace")
             except OSError:
@@ -2426,6 +2589,24 @@ class Manager:
                                 "refs": [], "unknown": True})
                 continue
             refs = php_refs(text)
+            # Follow one level of wrapper script referenced by
+            # absolute path (ExecStart=/opt/app/run.sh etc.).
+            for script in re.findall(
+                    r"(?<![\w.-])(/[A-Za-z0-9_./-]+\.(?:sh|bash))\b",
+                    text):
+                script_path = self.p(script) if self.sandbox \
+                    else Path(script)
+                try:
+                    if script_path.is_file() and \
+                            script_path.stat().st_size <= 4 * MIB:
+                        refs = sorted(set(refs) | set(php_refs(
+                            script_path.read_text(
+                                encoding="utf-8",
+                                errors="replace"))))
+                except OSError:
+                    workers.append({"file": str(script_path),
+                                    "kind": kind, "refs": [],
+                                    "unknown": True})
             if refs:
                 workers.append({"file": str(path), "kind": kind,
                                 "refs": refs})
@@ -2444,11 +2625,25 @@ class Manager:
                     or f"php{branch}" in pool["listen"]
                     or f"php-src-{version}" in pool["listen"]):
                 sockets.add(pool["listen"])
+        # TCP pools: listen=9000 / 127.0.0.1:9000 / localhost:9000
+        # / [::1]:9000 are the same endpoint.
+        def tcp_port(value):
+            match = re.fullmatch(
+                r"(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)?"
+                r":?(\d{2,5})", str(value).strip())
+            return match.group(1) if match else None
+        tcp_ports = {tcp_port(pool["listen"])
+                     for pool in self.parse_pools()
+                     if pool["listen"] and pool.get("version") in
+                     (version, branch)}
+        tcp_ports.discard(None)
         for site in self.parse_sites():
             for target in site["fastcgi_pass"]:
                 clean = target.replace("unix:", "")
                 if clean in sockets or f"php{branch}-fpm" in clean \
-                        or f"php-src-{version}" in clean:
+                        or f"php-src-{version}" in clean \
+                        or (tcp_port(clean) is not None
+                            and tcp_port(clean) in tcp_ports):
                     consumers.append(f"site:{site['server_name']}")
             for unknown in site.get("unknown", []):
                 consumers.append(
@@ -2469,7 +2664,78 @@ class Manager:
                     break
         if self.default_cli()["version"] == version:
             consumers.append("cli:default")
+        consumers.extend(self.apache_consumers(version))
+        consumers.extend(self.running_consumers(version))
         return sorted(set(consumers))
+
+    def apache_consumers(self, version):
+        """Apache is not managed by this tool, but it can serve
+        PHP via mod_php or proxy to FPM: retire must see it."""
+        branch = branch_of(version)
+        base = self.p("/etc/apache2")
+        if not base.is_dir():
+            return []
+        found = []
+        try:
+            files = [f for f in sorted(base.rglob("*"))
+                     if f.is_file()]
+        except OSError:
+            return ["unknown:apache:/etc/apache2 unreadable"]
+        if len(files) > 500:
+            found.append("unknown:apache:too many config files")
+            files = files[:500]
+        for conf in files:
+            try:
+                if conf.stat().st_size > 4 * MIB:
+                    found.append(f"unknown:apache:{conf} oversized")
+                    continue
+                text = conf.read_text(encoding="utf-8",
+                                      errors="replace")
+            except OSError:
+                found.append(f"unknown:apache:{conf}")
+                continue
+            refs = php_refs(text)
+            if branch in refs or version in refs or \
+                    f"php{branch}-fpm" in text or \
+                    f"php-src-{version}" in text:
+                found.append(f"apache:{conf}")
+            elif re.search(r"mod_php|libphp|php_module"
+                           r"|application/x-httpd-php"
+                           r"|SetHandler\s+proxy:unix:"
+                           r"|ProxyPassMatch.*unix:", text):
+                # PHP handler present but version unprovable.
+                found.append(f"unknown:apache:{conf}")
+        return found
+
+    def apache_present(self):
+        return self.p("/etc/apache2").is_dir()
+
+    def running_consumers(self, version):
+        """Live processes executing this PHP (queue workers started
+        by hand/screen/tmux leave no config file). Read-only /proc
+        scan; own process excluded."""
+        if self.sandbox:
+            return []
+        found = []
+        try:
+            entries = list(Path("/proc").iterdir())
+        except OSError:
+            return []
+        for entry in entries:
+            if not entry.name.isdigit() \
+                    or int(entry.name) == os.getpid():
+                continue
+            try:
+                cmdline = (entry / "cmdline").read_bytes()[:8192] \
+                    .replace(b"\0", b" ").decode(
+                        "utf-8", errors="replace")
+            except OSError:
+                continue
+            if running_consumer_match(cmdline, version):
+                found.append(f"process:{entry.name}")
+                if len(found) >= 20:
+                    break
+        return found
 
     def inventory(self):
         installed = []
@@ -2487,7 +2753,8 @@ class Manager:
         return {"os": self.os_release(), "default_cli": self.default_cli(),
                 "installed": installed, "pools": self.parse_pools(),
                 "sites": self.parse_sites(), "workers": self.parse_workers(),
-                "nginx": self.nginx_present()}
+                "nginx": self.nginx_present(),
+                "apache_present_not_managed": self.apache_present()}
 
     def service_state(self, unit):
         """SEC-017: exact systemd state, not lossy booleans.
@@ -2506,7 +2773,8 @@ class Manager:
             ["systemctl", "show", unit, "--no-pager",
              "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
              "-p", "UnitFileState", "-p", "FragmentPath",
-             "-p", "NeedDaemonReload"], check=False, capture=True)
+             "-p", "NeedDaemonReload"], check=False, capture=True,
+            timeout=10)
         if result.returncode != 0:
             return unknown
         props = {}
@@ -2627,7 +2895,15 @@ def php_refs(text):
         refs.append(match.group(1))
     for match in re.finditer(r"php-src-(\d+\.\d+\.\d+)", text):
         refs.append(match.group(1))
-    for match in re.finditer(r"/usr/(?:bin|sbin)/php(?:-fpm)?(\d+\.\d+)\b", text):
+    for match in re.finditer(
+            r"/[\w.-]+(?:/[\w.-]+)*/php(?:-cgi|-fpm)?-(\d+\.\d+)\b",
+            text):
+        refs.append(match.group(1))
+    for match in re.finditer(
+            r"/[\w.-]+(?:/[\w.-]+)*/php(?:-cgi|-fpm)?(\d+\.\d+)\b",
+            text):
+        refs.append(match.group(1))
+    for match in re.finditer(r"libphp(\d+\.\d+)\.so", text):
         refs.append(match.group(1))
     for match in re.finditer(r"(?<![\w/.-])php(?:-fpm)?(\d+\.\d+)\b", text):
         refs.append(match.group(1))
@@ -2639,6 +2915,30 @@ def php_refs(text):
                  text):
         refs.append("default")
     return sorted(set(refs))
+
+
+
+def running_consumer_match(cmdline, version):
+    """True when a live cmdline is a consumer of this PHP, not
+    the version's own FPM master/workers (which retire stops)
+    and not a bystander mentioning the string (log tail)."""
+    branch = branch_of(version)
+    own_fpm = (f"php-fpm: master process (/etc/php/{branch}/",
+               f"php-fpm: master process (/opt/php-{version}/",
+               f"/opt/php-{version}/sbin/php-fpm",
+               f"php-fpm{branch}", f"php-src-{version}-fpm")
+    if any(marker in cmdline for marker in own_fpm):
+        return False
+    if "php-manager" in cmdline:
+        return False
+    patterns = [
+        re.compile(rf"/opt/php-{re.escape(version)}/bin/php\b"),
+        re.compile(rf"(?:^|\s|/)php{re.escape(branch)}(?:\s|$)"),
+        re.compile(rf"/usr/bin/php{re.escape(branch)}\b"),
+        re.compile(rf"php-src-{re.escape(version)}/fpm\.sock"),
+        re.compile(rf"php{re.escape(branch)}-fpm\.sock"),
+    ]
+    return any(pattern.search(cmdline) for pattern in patterns)
 
 
 # ---------------------------------------------------------------------------
@@ -3028,7 +3328,7 @@ def supervisor_state(m, program):
     if m.sandbox or m.dry_run:
         return "unknown"
     result = m.run(["supervisorctl", "status", program],
-                   check=False, capture=True)
+                   check=False, capture=True, timeout=10)
     match = re.search(r"\b(RUNNING|STOPPED|STARTING|STOPPING|BACKOFF|"
                       r"EXITED|FATAL|UNKNOWN)\b", result.stdout or "")
     return match.group(1) if match else "unknown"
@@ -3992,6 +4292,17 @@ def restore_backup(m, backup_id, allow_legacy=False, _inject_failure=None,
     transaction artifacts are kept and success is never reported.
     """
     m.require_root_for_mutation()
+    nested_precheck = bool(getattr(m, "_journal_active", False)) \
+        and not _is_recovery
+    if not _is_recovery and not nested_precheck and not m.dry_run \
+            and (m.journal_path.exists()
+                 or m.journal_path.is_symlink()):
+        # Never layer a rollback over an unfinished transaction:
+        # its journal is the only recover path for that state.
+        raise ManagerError(
+            "Unfinished transaction journal exists; run "
+            "'php-manager recover' first (rollback would overwrite "
+            "the journal and lose the original recovery state)", 3)
     _backup_dir, manifest, prepared = _validate_backup(
         m, backup_id, allow_legacy=allow_legacy)
     if m.dry_run:
@@ -4020,12 +4331,28 @@ def restore_backup(m, backup_id, allow_legacy=False, _inject_failure=None,
         raise ManagerError(
             "systemd is not running; refusing a runtime-affecting "
             "rollback that cannot be verified (SEC-017)", 3)
+    # Drift report: files changed since the backup are about to
+    # be overwritten; name them before swapping anything.
+    drift = [str(path) for entry, path, _copy in prepared
+             if path is not None and id(entry) in changed_ids
+             and entry.get("kind") == "path"]
+    if drift and not _is_recovery:
+        print("Rollback will overwrite current state of:")
+        for item in drift[:50]:
+            print(f"  {item}")
+        if len(drift) > 50:
+            print(f"  ... and {len(drift) - 50} more")
     space_items = []
     for entry, path, copy in prepared:
         if copy is not None:
+            # Staging holds the backup copy beside the destination;
+            # pre-rollback holds the CURRENT tree (which may be far
+            # larger than the backup) in the backup root.
+            current_size = tree_size(path) if path.exists() \
+                and not path.is_symlink() else 0
             space_items.append((path.parent, tree_size(copy),
                                 f"rollback staging for {path}"))
-            space_items.append((m.backup_root, tree_size(copy),
+            space_items.append((m.backup_root, current_size,
                                 f"pre-rollback backup of {path}"))
     require_space_many(space_items)
     pre_id = None
@@ -4141,9 +4468,10 @@ def restore_backup(m, backup_id, allow_legacy=False, _inject_failure=None,
         for record in staged:
             path, stage, _trash, entry = record
             if entry["type"] == "missing" and not (
-                    any(part in str(path) for part in
-                        ("/opt/php-", "/etc/systemd/system/php",
-                         "/etc/nginx/", "/usr/local/bin/php"))
+                    restore_path_allowed(m, path)
+                    or any(part in str(path) for part in
+                           ("/opt/php-", "/etc/systemd/system/php",
+                            "/etc/nginx/", "/usr/local/bin/php"))
                     or path.suffix in (".ini", ".conf", ".service")):
                 continue
             trash = path.parent / f".{path.name}.pre-rollback-{suffix}"
@@ -4355,14 +4683,18 @@ _MUTATION_SCOPES = {
                      "/etc/systemd/system"), True, True),
     "switch-sites": (("/etc/nginx", "/etc/php",
                       "/etc/systemd/system"), True, True),
-    "create-site": (("/etc/nginx", "/var/www", "/srv"), True,
-                    False),
+    # create-site: only nginx config + the exact docroot/index
+    # passed as extra_paths. Snapshotting all of /var/www would
+    # copy gigabytes and rollback would revert live uploads/DBs.
+    "create-site": (("/etc/nginx",), True, False),
     "setup-fpm": (("/etc/systemd/system", "/etc/php"), False, True),
     "tune": (("/etc/php",), False, True),
     "extension": (("/etc/php",), False, True),
     "pecl": (("/etc/php",), False, True),
     "switch-worker": (("/etc/systemd/system", "/etc/supervisor",
-                       "/etc/cron.d", "/etc/crontab",
+                       "/etc/cron.d", "/etc/cron.hourly",
+                       "/etc/cron.daily", "/etc/cron.weekly",
+                       "/etc/cron.monthly", "/etc/crontab",
                        "/var/spool/cron/crontabs"), False, False),
     "retire": (("/etc/systemd/system",), False, True),
 }
@@ -4386,13 +4718,19 @@ def _snapshot_pre_state(m, operation, label=None,
         if opt.is_dir():
             paths += [str(d / "etc") for d in sorted(
                 opt.glob("php-*")) if (d / "etc").is_dir()]
+            paths += [str(d / ".php-manager.json") for d in sorted(
+                opt.glob("php-*"))
+                if (d / ".php-manager.json").is_file()]
             if label == "pecl":
                 paths += [str(d / "lib") for d in sorted(
                     opt.glob("php-*")) if (d / "lib").is_dir()]
     for path in paths:
         target = m.p(path) if path.startswith("/") and \
             not str(path).startswith(str(m.root)) else Path(path)
-        if target.exists() or target.is_symlink():
+        if target.exists() or target.is_symlink() \
+                or path in extra_paths:
+            # extra_paths snapshot even when missing, so recovery
+            # removes exactly what the operation created.
             backup.snapshot(target)
     backup.snapshot_alternatives()
     if not m.sandbox and not m.dry_run:
@@ -4429,6 +4767,10 @@ def journaled_mutation(m, label, extra_paths=()):
     if m.dry_run:
         yield
         return
+    if getattr(m, "_journal_active", False):
+        raise ManagerError(
+            "Nested journaled mutation refused: it would "
+            "overwrite the outer transaction journal", 4)
     m.preflight_mutating()
     backup = _snapshot_pre_state(m, "mutation", label,
                                  extra_paths)
@@ -4524,6 +4866,55 @@ def _cleanup_install_artifacts(m, prepared, tx):
         elif candidate.exists():
             candidate.unlink()
     return failures
+
+
+def abandon_journal(m, confirm=None):
+    """Controlled escape from a wedged journal: print exactly
+    what is being given up, delete ONLY the journal, keep every
+    backup. Never a silent rm of the journal file."""
+    m.require_root_for_mutation()
+    try:
+        journal = m.read_journal()
+    except ManagerError as exc:
+        # The escape hatch must work when the journal itself is
+        # corrupt/unsafe: fixed confirm token, journal only,
+        # backups kept.
+        if confirm != "ABANDON-CORRUPT-JOURNAL":
+            raise ManagerError(
+                f"Journal is unreadable/invalid ({exc}). To give "
+                "up recovery and delete ONLY the journal (backups "
+                "kept), re-run with --confirm "
+                "ABANDON-CORRUPT-JOURNAL.", 3) from exc
+        if m.dry_run:
+            print(m.t("dry_run"))
+            return None
+        print("Deleting corrupt journal; backups kept for manual "
+              "rollback. Current on-disk state is accepted.")
+        m.journal_path.unlink(missing_ok=True)
+        m.log("recover-abandon-corrupt", "")
+        return "corrupt"
+    if journal is None:
+        print("No unfinished transaction journal.")
+        return None
+    tx = journal["transaction_id"]
+    if confirm != f"ABANDON-{tx[:12]}":
+        raise ManagerError(
+            "Abandoning recovery requires --confirm "
+            f"ABANDON-{tx[:12]}. Journal phase="
+            f"{journal['phase']}, backup={journal['backup_id']}, "
+            f"pre-rollback={journal['pre_rollback_id']}. Backups "
+            "are kept; only the journal is deleted and the "
+            "current on-disk state becomes the accepted state.", 3)
+    if m.dry_run:
+        print(m.t("dry_run"))
+        return None
+    print(f"Abandoning journal {tx[:12]} phase={journal['phase']}; "
+          f"backups {journal['backup_id']} and "
+          f"{journal['pre_rollback_id']} are kept for manual "
+          "rollback.")
+    m.clear_journal()
+    m.log("recover-abandon", tx[:12])
+    return tx
 
 
 def recover_transaction(m):
@@ -4641,7 +5032,11 @@ def recover_transaction(m):
             raise ManagerError(
                 f"Recovery failed ({exc}); journal and transaction "
                 "artifacts kept. Fix the cause and run "
-                "'php-manager recover' again.", 4) from exc
+                "'php-manager recover' again. If the pre-state is "
+                "provably no longer wanted, the controlled escape "
+                "is 'php-manager recover --abandon --confirm "
+                f"ABANDON-{journal['transaction_id'][:12]}' "
+                "(backups are kept).", 4) from exc
         journal["phase"] = "recovered"
         journal = m.write_journal(journal)
         cleanup = _cleanup_transaction_artifacts(
@@ -4666,19 +5061,29 @@ def recover_transaction(m):
 
 def list_backups(m):
     rows = []
-    if m.backup_root.is_dir():
-        for entry in sorted(m.backup_root.iterdir(), reverse=True):
+    try:
+        entries = sorted(m.backup_root.iterdir(), reverse=True) \
+            if m.backup_root.is_dir() else []
+    except OSError:
+        return rows  # e.g. non-root vs 0700 backup root: no crash
+    if True:
+        for entry in entries:
             manifest = entry / "manifest.json"
             if manifest.exists():
                 size = _tree_size_inodes(entry)[0] \
                     if entry.is_dir() else 0
                 try:
-                    data = json.loads(manifest.read_text(encoding="utf-8"))
+                    data = json.loads(manifest.read_text(
+                        encoding="utf-8", errors="replace"))
+                    if not isinstance(data, dict):
+                        raise ValueError("manifest not an object")
                     rows.append({"id": entry.name,
                                  "created_at": data.get("created_at"),
-                                 "entries": len(data.get("entries", [])),
+                                 "entries": len(data.get("entries", []))
+                                 if isinstance(data.get("entries"), list)
+                                 else 0,
                                  "size_bytes": size})
-                except ValueError:
+                except (ValueError, OSError, TypeError, AttributeError):
                     rows.append({"id": entry.name, "size_bytes": size})
     return rows
 
@@ -4694,6 +5099,10 @@ def backup_usage(m):
 
 
 def prune_backups(m, keep=10, confirm=None):
+    if not isinstance(keep, int) or keep < 1:
+        raise ManagerError(
+            "prune-backups --keep must be at least 1 (refusing to "
+            "delete every backup)", 2)
     """Explicit prune only. Never auto-deletes, never deletes the
     newest `keep`, and never deletes backups a live journal needs
     for rollback/recovery."""
@@ -4866,6 +5275,11 @@ def install_dependencies(m, with_nginx=False):
            "-o", "Acquire::Retries=2",
            "-o", "Acquire::http::Timeout=30",
            "-o", "Acquire::https::Timeout=30"]
+    require_space_many([
+        (m.p("/var/cache/apt/archives"), 2 * 1024 * MIB,
+         "APT dependency download/install headroom"),
+        (m.p("/usr"), 2 * 1024 * MIB,
+         "APT dependency install headroom")])
     m.run(apt + ["update"], privileged=True, env=_apt_env())
     inst, remv, _conf = _apt_simulate(m, ["install"] + packages)
     if remv:
@@ -4953,6 +5367,43 @@ def missing_packages(m, packages):
         if not satisfied:
             missing.append(package)
     return missing
+
+def _descendant_pids(root_pid):
+    children = {}
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return [root_pid]
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat_text = (entry / "stat").read_text(
+                encoding="utf-8", errors="replace")
+            ppid = int(stat_text.rsplit(") ", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        children.setdefault(ppid, []).append(int(entry.name))
+    found, stack = [], [root_pid]
+    while stack:
+        pid = stack.pop()
+        found.append(pid)
+        stack.extend(children.get(pid, []))
+    return found
+
+
+def _descendant_rss(root_pid):
+    total = 0
+    for pid in _descendant_pids(root_pid):
+        try:
+            for line in Path(f"/proc/{pid}/status").read_text(
+                    encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("VmRSS:"):
+                    total += int(line.split()[1]) * 1024
+        except (OSError, IndexError, ValueError):
+            continue
+    return total
+
 
 def _process_group_rss(pgid):
     total = 0
@@ -5271,7 +5722,7 @@ def run_limited(m, argv, cwd=None, env=None, budget=None,
                 raise ManagerError(
                     f"{label} timed out after {timeout}s; aborting "
                     "build process group", 4)
-            rss = _process_group_rss(pgid)
+            rss = _descendant_rss(proc.pid)
             peak_rss = max(peak_rss, rss)
             res = detect_resources()
             available = res.get("effective_available") or 0
@@ -5301,19 +5752,24 @@ def run_limited(m, argv, cwd=None, env=None, budget=None,
                     f"limit {int(memory_max * 1.25) // MIB} MiB; "
                     "aborting safely", 4)
             if pressure and paused_since is None:
-                try:
-                    os.killpg(pgid, signal.SIGSTOP)
-                except OSError:
-                    pass
+                # Build tree may be in its own session (supervisor
+                # start_new_session): stop descendants, not only
+                # the manager's process group.
+                for pid in _descendant_pids(proc.pid):
+                    try:
+                        os.kill(pid, signal.SIGSTOP)
+                    except OSError:
+                        pass
                 paused_since = time.time()
                 print(f"[low-resource] paused {label}: RSS "
                       f"{rss // MIB} MiB, available "
                       f"{available // MIB} MiB")
             elif not pressure and paused_since is not None:
-                try:
-                    os.killpg(pgid, signal.SIGCONT)
-                except OSError:
-                    pass
+                for pid in _descendant_pids(proc.pid):
+                    try:
+                        os.kill(pid, signal.SIGCONT)
+                    except OSError:
+                        pass
                 print(f"[low-resource] resumed {label}")
                 paused_since = None
             elif paused_since is not None and \
@@ -6114,6 +6570,22 @@ def tune_ini_content(m, version, opcache_so=None, opcache_mb=None):
     return "\n".join(lines) + "\n", opcache_mb
 
 
+def nginx_worker_identity(m):
+    """Socket owner must be connectable by nginx workers; root
+    probes cannot see a permission mismatch. Derive from the
+    nginx.conf `user` directive, default www-data."""
+    try:
+        text = m.p("/etc/nginx/nginx.conf").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return "www-data", "www-data"
+    match = re.search(r"(?m)^\s*user\s+(\S+)(?:\s+(\S+))?\s*;",
+                      strip_nginx_comments(text))
+    if match:
+        return match.group(1), match.group(2) or match.group(1)
+    return "www-data", "www-data"
+
+
 def pool_content(m, version, name="www", user="www-data", group="www-data",
                  max_children=None):
     if max_children is None:
@@ -6124,12 +6596,13 @@ def pool_content(m, version, name="www", user="www-data", group="www-data",
                 "cannot fit even one worker; retire/disable an "
                 "old version or reduce pools first.", 3)
     socket = m.socket_path(version, name)
+    nginx_user, nginx_group = nginx_worker_identity(m)
     return f"""[{name}]
 user = {user}
 group = {group}
 listen = {socket}
-listen.owner = www-data
-listen.group = www-data
+listen.owner = {nginx_user}
+listen.group = {nginx_group}
 listen.mode = 0660
 pm = ondemand
 pm.max_children = {max_children}
@@ -6164,7 +6637,12 @@ RuntimeDirectory=php-src-{version}
 RuntimeDirectoryMode=0755
 ExecStart={prefix}/sbin/php-fpm --nodaemonize --fpm-config {prefix}/etc/php-fpm.conf
 ExecReload=/bin/kill -USR2 $MAINPID
+# SIGQUIT is php-fpm graceful stop; SIGTERM cuts in-flight
+# requests immediately.
+KillSignal=SIGQUIT
+TimeoutStopSec=30
 Restart=on-failure
+RestartSec=2
 PrivateTmp=true
 NoNewPrivileges=true
 
@@ -6200,6 +6678,8 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
     # target are already committed, delta 0.
     budget_info = fpm_ram_budget(m)
     add_children = 0
+    unit_state = m.service_state(m.unit_name(version))
+    starting_stopped = not m.sandbox and not unit_state["active"]
     if pools_from:
         old_row = m.find_installed(pools_from)
         if old_row:
@@ -6218,18 +6698,30 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
                         raise ManagerError(
                             "Refusing pool migration (SEC-027): "
                             f"unreadable source pool {conf}", 3)
-                    match = re.search(
-                        r"^pm\.max_children\s*=\s*(\d+)",
-                        text, re.M)
-                    if not match:
+                    matches = re.findall(
+                        r"(?m)^\s*pm\.max_children\s*=\s*(\d+)",
+                        text)
+                    sections = [name for name in re.findall(
+                        r"(?m)^\s*\[([^\]]+)\]\s*$", text)
+                        if name != "global"]
+                    if not matches or len(matches) < len(sections):
                         raise ManagerError(
                             "Refusing pool migration (SEC-027): "
-                            f"{conf} has no pm.max_children, RAM "
-                            "use unknown", 3)
-                    add_children += int(match.group(1))
+                            f"{conf} has a pool without "
+                            "pm.max_children, RAM use unknown", 3)
+                    add_children += sum(int(v) for v in matches)
     elif not (pool_dir / "www.conf").exists():
         add_children = max(1, budget_info["new_pool_max_children"])
     add_masters = 0 if version in budget_info["version_set"] else 1
+    if starting_stopped and not pools_from:
+        # Starting a stopped master commits its existing pools +
+        # OPcache now; delta-0 must not bypass the budget gate.
+        existing = [pool for pool in m.parse_pools()
+                    if pool.get("version") == version]
+        if existing:
+            add_children = max(add_children, sum(
+                pool["max_children"] or 0 for pool in existing))
+            add_masters = max(add_masters, 1)
     fpm_budget_gate(m, add_children=add_children,
                     add_masters=add_masters,
                     what=f"FPM setup for PHP {version}")
@@ -6265,44 +6757,82 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
                 source_dir = m.p(f"/etc/php/{branch_of(pools_from)}/fpm/pool.d")
             if source_dir.is_dir():
                 for conf in sorted(source_dir.glob("*.conf")):
+                    if (pool_dir / conf.name).exists():
+                        # Never overwrite a target pool that may
+                        # already serve sites / be admin-tuned.
+                        for existing_name in re.findall(
+                                r"(?m)^\s*\[([^\]]+)\]\s*$",
+                                (pool_dir / conf.name).read_text(
+                                    encoding="utf-8",
+                                    errors="replace")):
+                            if existing_name != "global":
+                                copied.append(existing_name)
+                        continue
                     text = conf.read_text(encoding="utf-8", errors="replace")
-                    name_match = re.search(r"^\[([^\]]+)\]", text, re.M)
-                    name = name_match.group(1) if name_match else conf.stem
-                    if not POOL_RE.fullmatch(name) \
+                    names = [n for n in re.findall(
+                        r"(?m)^\s*\[([^\]]+)\]\s*$", text)
+                        if n != "global"]
+                    if not names or not all(
+                            POOL_RE.fullmatch(n) for n in names) \
                             or not POOL_RE.fullmatch(conf.stem):
                         continue
-                    # Preserve user/group/pm settings; only the socket
-                    # (and slowlog path) moves to the new version.
-                    text = re.sub(r"^listen\s*=.*$",
-                                  f"listen = {m.socket_path(version, name)}",
-                                  text, flags=re.M)
-                    text = re.sub(r"^slowlog\s*=.*$",
-                                  f"slowlog = /var/log/php-src-{version}-{name}-slow.log",
-                                  text, flags=re.M)
-                    if not re.search(r"^security\.limit_extensions\s*=",
-                                     text, re.M):
-                        text += "\nsecurity.limit_extensions = .php\n"
-                    text = re.sub(r"^clear_env\s*=.*$", "clear_env = yes",
-                                  text, flags=re.M)
-                    if not re.search(r"^clear_env\s*=", text, re.M):
-                        text += "clear_env = yes\n"
-                    text = re.sub(
-                        r"^security\.limit_extensions\s*=.*$",
-                        "security.limit_extensions = .php", text, flags=re.M)
-                    text = re.sub(r"^listen\.mode\s*=.*$",
-                                  "listen.mode = 0660", text, flags=re.M)
-                    if re.search(r"^user\s*=\s*root\s*$", text, re.M):
+                    if re.search(r"^\s*user\s*=\s*root\s*$", text,
+                                 re.M):
                         raise ManagerError(
                             f"Refusing FPM pool running as root: {conf}", 4)
+                    # Per-section socket: multi-pool files must not
+                    # collapse every pool onto one listen socket.
+                    # Identity/env/access settings are preserved
+                    # verbatim; only listen/slowlog move.
+                    parts = re.split(
+                        r"(?m)^(\s*\[[^\]]+\]\s*)$", text)
+                    rebuilt = [parts[0]]
+                    for index in range(1, len(parts) - 1, 2):
+                        header, body = parts[index], parts[index + 1]
+                        section = re.search(
+                            r"\[([^\]]+)\]", header).group(1)
+                        if section != "global":
+                            body = re.sub(
+                                r"(?m)^\s*listen\s*=.*$",
+                                f"listen = "
+                                f"{m.socket_path(version, section)}",
+                                body)
+                            body = re.sub(
+                                r"(?m)^\s*slowlog\s*=.*$",
+                                f"slowlog = /var/log/php-src-"
+                                f"{version}-{section}-slow.log", body)
+                            if not re.search(
+                                    r"(?m)^\s*security\."
+                                    r"limit_extensions\s*=", body):
+                                body += ("\nsecurity."
+                                         "limit_extensions = .php\n")
+                            if not re.search(r"(?m)^\s*clear_env\s*=",
+                                             body):
+                                body += "clear_env = yes\n"
+                        rebuilt += [header, body]
+                    text = "".join(rebuilt)
                     mode = min(conf.stat().st_mode & 0o777, 0o640)
                     m.write_system_file(pool_dir / conf.name, text, mode)
-                    copied.append(name)
+                    copied.extend(names)
+    config_changed = bool(copied)
+    def write_if_changed(path, content, mode=0o644):
+        try:
+            if path.read_text(encoding="utf-8",
+                              errors="replace") == content:
+                return False
+        except OSError:
+            pass
+        m.write_system_file(path, content, mode)
+        return True
     if "www" not in copied and not (pool_dir / "www.conf").exists():
-        m.write_system_file(pool_dir / "www.conf",
-                            pool_content(m, version))
-    m.write_system_file(prefix / "etc" / "php-fpm.conf",
-                        fpm_config_content(m, version))
-    m.write_system_file(unit_path, unit_content(m, version))
+        config_changed = write_if_changed(
+            pool_dir / "www.conf", pool_content(m, version)) \
+            or config_changed
+    config_changed = write_if_changed(
+        prefix / "etc" / "php-fpm.conf",
+        fpm_config_content(m, version)) or config_changed
+    unit_changed = write_if_changed(
+        unit_path, unit_content(m, version))
     # Runtime + log locations for the config test and the service.
     run_dir = m.p(f"/run/php-src-{version}")
     if run_dir.is_symlink():
@@ -6318,8 +6848,24 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
                        check=False, capture=True)
         if result.returncode != 0:
             raise ManagerError("systemctl daemon-reload failed", 4)
-        for action in ("enable", "restart"):
+        result = m.service("enable", m.unit_name(version))
+        if result.returncode != 0:
+            raise ManagerError(
+                f"systemctl enable {m.unit_name(version)} failed", 4)
+        active = bool(m.service_state(m.unit_name(version))["active"])
+        # Idempotent setup on a serving FPM must not hard-restart
+        # it: reload only when config changed, restart only when
+        # the unit itself changed or the master is down.
+        if unit_changed or not active:
+            action = "restart" if active else "start"
+        elif config_changed:
+            action = "reload"
+        else:
+            action = None
+        if action:
             result = m.service(action, m.unit_name(version))
+            if result.returncode != 0 and action == "reload":
+                result = m.service("restart", m.unit_name(version))
             if result.returncode != 0:
                 raise ManagerError(
                     f"systemctl {action} {m.unit_name(version)} "
@@ -6352,9 +6898,27 @@ def restart_fpm(m, version):
             "systemd is not running; cannot restart/verify FPM", 4)
     action = "reload" if m.service_state(unit)["active"] else "restart"
     result = m.service(action, unit)
-    if result.returncode != 0:
-        # Reload can fail on a wedged master; one restart attempt,
-        # then fail loudly.
+    if result.returncode != 0 and action == "reload":
+        # Never turn a failed reload into downtime when the new
+        # config itself is invalid: the old master is still
+        # serving. Config-test first; only a wedged master with
+        # valid config gets the hard restart.
+        row = m.find_installed(version)
+        if row and row["kind"] == "managed":
+            conf = m.prefix(version) / "etc" / "php-fpm.conf"
+            fpm = m.prefix(version) / "sbin" / "php-fpm"
+        else:
+            conf = m.p(f"/etc/php/{branch_of(version)}/fpm/"
+                       "php-fpm.conf")
+            fpm = Path(f"/usr/sbin/php-fpm{branch_of(version)}")
+        test = m.run([str(fpm), "-tt", "--fpm-config", str(conf)],
+                     check=False, capture=True, timeout=30) \
+            if Path(fpm).exists() else None
+        if test is not None and test.returncode != 0:
+            raise ManagerError(
+                f"FPM reload failed and config test fails; old "
+                f"master left serving, NOT hard-restarting: "
+                f"{(test.stderr or '')[-500:]}", 4)
         result = m.service("restart", unit)
         if result.returncode != 0:
             raise ManagerError(f"FPM {action}/restart failed: {unit}", 4)
@@ -6413,22 +6977,35 @@ def apply_tune(m, version, max_children=None):
                  if row["kind"] == "managed" else
                  m.p(f"/etc/php/{branch_of(version)}/fpm/pool.d"))
     add_children = 0
+    tune_files = sorted(pool_glob.glob("*.conf"))
     if max_children:
-        for conf in sorted(pool_glob.glob("*.conf")):
-            try:
-                text = conf.read_text(encoding="utf-8",
-                                      errors="replace")
-            except OSError:
+        # Count every pool section incl. include= files; the
+        # rewrite below sets every pool in each file, so the
+        # budget delta must sum over pools, not files.
+        version_pools = [pool for pool in m.parse_pools()
+                         if pool.get("version") in
+                         (version, branch_of(version))
+                         and (row["kind"] == "managed") ==
+                         (pool.get("version") == version)]
+        if any(pool.get("unknown") or
+               pool["max_children"] is None
+               for pool in version_pools):
+            raise ManagerError(
+                "Refusing tune (SEC-027): a pool has no "
+                "pm.max_children, RAM use unknown", 3)
+        add_children = sum(
+            max(0, max_children - pool["max_children"])
+            for pool in version_pools)
+        tune_files = sorted({Path(pool["file"])
+                             for pool in version_pools}) \
+            or tune_files
+        for conf in tune_files:
+            if not restore_path_allowed(m, conf):
                 raise ManagerError(
-                    f"Refusing tune (SEC-027): unreadable pool "
-                    f"{conf}", 3)
-            match = re.search(r"^pm\.max_children\s*=\s*(\d+)",
-                              text, re.M)
-            if not match:
-                raise ManagerError(
-                    f"Refusing tune (SEC-027): {conf} has no "
-                    "pm.max_children, RAM use unknown", 3)
-            add_children += max(0, max_children - int(match.group(1)))
+                    f"Refusing tune: pool file {conf} is outside "
+                    "the journal/rollback scope (include= to an "
+                    "unmanaged path); move it under the PHP "
+                    "config tree first", 3)
     if not m.dry_run:
         fpm_budget_gate(m, add_children=add_children,
                         add_opcache_mb=add_opcache,
@@ -6446,13 +7023,13 @@ def apply_tune(m, version, max_children=None):
             else:
                 m.write_system_file(target, content)
         if max_children:
-            for conf in sorted(pool_glob.glob("*.conf")):
+            for conf in tune_files:
                 backup.snapshot(conf)
                 backup.save()
                 text = conf.read_text(encoding="utf-8", errors="replace")
-                text = re.sub(r"^pm\.max_children\s*=.*$",
+                text = re.sub(r"(?m)^\s*pm\.max_children\s*=.*$",
                               f"pm.max_children = {max_children}",
-                              text, flags=re.M)
+                              text)
                 if not m.dry_run:
                     m.write_system_file(conf, text)
         if not m.dry_run:
@@ -6919,6 +7496,12 @@ def switch_cli(m, version_or_binary, record_backup=True,
                 f"Refusing unverified CLI binary: {binary}", 3)
         version = match[0]["version"]
     current = m.default_cli()
+    if current.get("unverified") and not allow_missing:
+        raise ManagerError(
+            "Current default CLI is an unverified binary "
+            f"({current['binary']}); extension parity cannot be "
+            "checked. Refusing to switch (pass "
+            "--allow-missing-extensions to override explicitly)", 3)
     if current["version"] and version != "?" and not allow_missing:
         missing = m.missing_extensions(current["version"], version)
         if missing:
@@ -6971,8 +7554,6 @@ def _check_parity(m, target_version, current_sockets, allow_missing):
     site's current sockets, custom pool sockets included. A socket
     whose source cannot be identified fails closed instead of
     silently skipping the gate."""
-    if allow_missing:
-        return
     sources = set()
     for socket in current_sockets:
         pool = m.pool_for_socket(socket)
@@ -6985,7 +7566,7 @@ def _check_parity(m, target_version, current_sockets, allow_missing):
                     m.socket_path(row["version"]) == socket:
                 sources.add(row["version"])
                 matched = True
-        if not matched:
+        if not matched and not allow_missing:
             raise ManagerError(
                 f"Cannot identify PHP version behind socket "
                 f"{socket}; extension parity cannot be verified. "
@@ -6996,14 +7577,16 @@ def _check_parity(m, target_version, current_sockets, allow_missing):
         if source == target_version:
             continue
         row = m.find_installed(source)
-        if not row:
+        if not row and not allow_missing:
             raise ManagerError(
                 f"Source PHP {source} is not a verified install; "
                 "extension parity cannot be verified. Refusing to "
                 "switch (pass --allow-missing-extensions to "
                 "override explicitly)", 3)
+        if not row:
+            continue
         missing = m.missing_fpm_extensions(row["version"], target_version)
-        if missing:
+        if missing and not allow_missing:
             raise ManagerError(m.t("err_missing_ext_block",
                                    list=", ".join(missing)), 3)
 
@@ -7030,7 +7613,12 @@ def fpm_socket_probe(socket_path, timeout=5):
                 "!I", n | 0x80000000)
         return length(len(name)) + length(len(value)) + name + value
 
-    info = Path(socket_path).lstat()
+    try:
+        info = Path(socket_path).lstat()
+    except OSError as exc:
+        raise ManagerError(
+            f"FPM socket {socket_path} missing/unreadable: {exc}",
+            4) from exc
     if not stat.S_ISSOCK(info.st_mode):
         raise ManagerError(f"{socket_path} is not a Unix socket", 4)
     params = b"".join([
@@ -7070,22 +7658,30 @@ def switch_site(m, site_name, version, pool=None, allow_missing=False,
     row = m.find_installed(version)
     if not row:
         raise ManagerError(m.t("err_not_installed", version=version), 3)
-    sites = [s for s in m.parse_sites()
-             if site_name in (s["server_name"], s["file"],
-                              Path(s["file"]).name)
-             or site_name in s["server_name"].split()]
+    all_sites = m.parse_sites()
+    # Exact server_name token wins; filename is only a fallback
+    # (a file holding example.test + other.test must not match
+    # both blocks for "example.test").
+    sites = [s for s in all_sites
+             if site_name in s["server_name"].split()]
+    if not sites:
+        sites = [s for s in all_sites
+                 if site_name in (s["file"], Path(s["file"]).name)]
     if not sites:
         raise ManagerError(m.t("err_site_not_found", site=site_name), 3)
     site = sites[0]
+    raw_all = [t for entry in sites
+               for t in entry.get("raw_fastcgi_pass", [])]
     if any(not (t.startswith("unix:")
                 or re.match(r"127\.0\.0\.1:\d+$", t))
-           for t in site.get("raw_fastcgi_pass", [])):
+           for t in raw_all):
         raise ManagerError(m.t("err_unsupported_site", site=site_name)
                            + " (upstream/variable fastcgi_pass; "
                            "switch it manually)", 3)
-    direct = [t for t in site["fastcgi_pass"]
+    passes_all = [t for entry in sites for t in entry["fastcgi_pass"]]
+    direct = [t for t in passes_all
               if t.startswith("unix:") or re.match(r"127\.0\.0\.1:\d+", t)]
-    if not direct or len(direct) != len(site["fastcgi_pass"]):
+    if not direct or len(direct) != len(passes_all):
         raise ManagerError(m.t("err_unsupported_site", site=site_name), 3)
     current_sockets = {t.replace("unix:", "") for t in direct}
     _check_parity(m, version, current_sockets, allow_missing)
@@ -7113,52 +7709,94 @@ def switch_site(m, site_name, version, pool=None, allow_missing=False,
             if source_pools else None
         setup_fpm(m, version, pools_from=source_version)
         target_entry = m.pool_entry(version, pool)
-    if target_entry is not None and source_identity \
-            and (target_entry["user"], target_entry["group"]) \
-            not in source_identity and not explicit_pool:
+    if target_entry is None and not m.dry_run:
         raise ManagerError(
-            f"Target pool {pool} for PHP {version} runs as "
-            f"{target_entry['user']}:{target_entry['group']}, source "
-            f"pool runs as {sorted(source_identity)}; refusing to "
-            "break pool isolation", 3)
+            f"Target pool {pool} for PHP {version} does not exist "
+            "after setup; refusing to point nginx at a socket "
+            "nothing serves", 3)
+    if target_entry is not None and source_identity and (
+            target_entry["user"],
+                            target_entry["group"]) \
+            not in source_identity:
+        if not explicit_pool:
+            raise ManagerError(
+                f"Target pool {pool} for PHP {version} runs as "
+                f"{target_entry['user']}:{target_entry['group']}, "
+                f"source pool runs as {sorted(source_identity)}; "
+                "refusing to break pool isolation", 3)
+        print(f"WARNING: explicit --pool {pool} changes site "
+              f"identity {sorted(source_identity)} -> "
+              f"{target_entry['user']}:{target_entry['group']}")
     new_socket = m.socket_path(version, pool)
-    real_file = Path(site["real_file"])
-    text = real_file.read_text(encoding="utf-8", errors="replace")
-    # Replace only inside the matching server block.
-    blocks = server_blocks(text)
-    new_text = text
-    for block in blocks:
-        name = re.search(r"server_name\s+([^;]+);",
-                         strip_nginx_comments(block))
-        names = name.group(1).split() if name else []
-        if site_name in names or site_name == Path(site["file"]).name:
-            def _replace(match):
-                target = match.group(2).strip()
-                clean = target.replace("unix:", "")
-                if clean in current_sockets:
-                    return (f"{match.group(1)}fastcgi_pass "
-                            f"unix:{new_socket};")
-                return match.group(0)
-            new_block = re.sub(
-                r"(?m)^(?!\s*#)(.*?)fastcgi_pass\s+([^;]+);",
-                _replace, block)
-            new_text = text.replace(block, new_block, 1)
-            break
-    if new_text == text:
+    if not new_socket.startswith("/"):
         raise ManagerError(
-            "No fastcgi_pass replaced (directive may live in an "
-            "included snippet); refusing to report success", 3)
+            f"Target pool {pool} for PHP {version} listens on "
+            f"TCP ({new_socket}); php-manager cutover supports "
+            "Unix sockets only. Refusing instead of writing an "
+            "invalid fastcgi_pass.", 3)
+    # Every matching block (80+443, multiple files) switches;
+    # switching one and reporting success is a false PASS.
+    writes = []
+    for real_name in sorted({entry["real_file"] for entry in sites}):
+        real_file = Path(real_name)
+        text = real_file.read_text(encoding="utf-8",
+                                   errors="replace")
+        new_text = text
+        for block in server_blocks(text):
+            name = re.search(r"server_name\s+([^;]+);",
+                             strip_nginx_comments(block))
+            names = name.group(1).split() if name else []
+            if site_name in names or (
+                    site_name == real_file.name
+                    and not any(site_name in entry["server_name"].split()
+                                for entry in sites)):
+                def _replace(match):
+                    target = match.group(2).strip()
+                    clean = target.replace("unix:", "")
+                    if clean in current_sockets:
+                        return (f"{match.group(1)}fastcgi_pass "
+                                f"unix:{new_socket};")
+                    return match.group(0)
+                new_block = re.sub(
+                    r"(?m)^(?!\s*#)(.*?)fastcgi_pass\s+([^;]+);",
+                    _replace, block)
+                new_text = new_text.replace(block, new_block, 1)
+        if new_text == text:
+            if current_sockets == {new_socket}:
+                continue  # already switched: idempotent success
+            raise ManagerError(
+                "No fastcgi_pass replaced in "
+                f"{real_file} (directive may live in an included "
+                "snippet); refusing to report success", 3)
+        writes.append((real_file, new_text))
+    if not writes:
+        print(f"Site {site['server_name']} already on PHP "
+              f"{version} ({new_socket}); nothing to switch.")
+        return None
+    if not m.sandbox and not m.dry_run:
+        # Prove the target FPM serves BEFORE nginx points at it;
+        # probing after reload leaves a real 502 window.
+        state = m.service_state(m.unit_name(version))
+        if not state["active"]:
+            raise ManagerError(
+                f"Target FPM {m.unit_name(version)} is not active "
+                f"({state['active_state']}); refusing cutover. "
+                f"Start it first (setup-fpm {version}).", 3)
+        fpm_socket_probe(new_socket)
     backup = Backup(m, "switch-site")
-    backup.snapshot(real_file)
+    for real_file, _text in writes:
+        backup.snapshot(real_file)
     backup.snapshot_service("nginx.service")
     backup.save()
     if m.dry_run:
         print(m.t("dry_run"))
-        print(f"  {real_file}: fastcgi_pass -> unix:{new_socket}")
+        for real_file, _text in writes:
+            print(f"  {real_file}: fastcgi_pass -> unix:{new_socket}")
         return None
     try:
-        mode = real_file.stat().st_mode & 0o7777
-        m.write_system_file(real_file, new_text, mode)
+        for real_file, new_text in writes:
+            mode = real_file.stat().st_mode & 0o7777
+            m.write_system_file(real_file, new_text, mode)
         m.nginx_test_and_reload()
         if not m.sandbox:
             # Item 9: prove the target FPM actually answers, and
@@ -7226,8 +7864,11 @@ def switch_all_sites(m, version, allow_missing=False):
     done = []
     for name in seen:
         try:
-            switch_site(m, name, version,
-                        allow_missing=allow_missing)
+            # One transaction per site: a later failure must not
+            # flip already-verified sites back to the old PHP.
+            with journaled_mutation(m, "switch-site"):
+                switch_site(m, name, version,
+                            allow_missing=allow_missing)
         except Exception as exc:
             raise ManagerError(
                 f"Bulk switch stopped at site {name}: {exc}. "
@@ -7249,6 +7890,12 @@ def create_site(m, name, docroot, port, version):
     if not re.fullmatch(r"/[A-Za-z0-9_./-]+", docroot) \
             or ".." in Path(docroot).parts:
         raise ManagerError("Invalid docroot", 2)
+    if not (docroot.startswith("/var/www/")
+            or docroot.startswith("/srv/")):
+        raise ManagerError(
+            "Refusing docroot outside /var/www or /srv: "
+            f"{docroot} (create-site must never write into a "
+            "live application or system directory)", 3)
     validate_version(version)
     if not m.find_installed(version):
         raise ManagerError(m.t("err_not_installed", version=version), 3)
@@ -7261,6 +7908,30 @@ def create_site(m, name, docroot, port, version):
     backup.snapshot(available)
     backup.snapshot(enabled)
     root_path = m.p(docroot) if docroot.startswith("/") else Path(docroot)
+    if root_path.is_symlink():
+        raise ManagerError(
+            f"Refusing symlinked docroot: {docroot}", 3)
+    try:
+        non_empty = root_path.is_dir() and any(root_path.iterdir())
+    except OSError as exc:
+        raise ManagerError(
+            f"Cannot inspect docroot {docroot}: {exc}", 3) from exc
+    if non_empty:
+        raise ManagerError(
+            f"Docroot {docroot} already exists and is not empty; "
+            "refusing to write into a live application directory", 3)
+    if not m.socket_path(version).startswith("/"):
+        raise ManagerError(
+            f"PHP {version} www pool listens on TCP "
+            f"({m.socket_path(version)}); create-site supports "
+            "Unix sockets only.", 3)
+    if not m.sandbox and not m.dry_run:
+        state = m.service_state(m.unit_name(version))
+        if not state["active"]:
+            raise ManagerError(
+                f"FPM {m.unit_name(version)} is not active; "
+                "refusing to create a site that would 502", 3)
+        fpm_socket_probe(m.socket_path(version))
     index = root_path / "index.php"
     backup.snapshot(index)
     backup.save()
@@ -7320,9 +7991,10 @@ def switch_worker(m, file_path, version, allow_missing=False):
     path = Path(file_path)
     if not path.is_absolute():
         path = m.p("/" + file_path)
-    allowed_dirs = [m.p(d) for d in ("/etc/systemd/system",
-                                     "/etc/supervisor", "/etc/cron.d",
-                                     "/var/spool/cron/crontabs")]
+    allowed_dirs = [m.p(d) for d in (
+        "/etc/systemd/system", "/etc/supervisor", "/etc/cron.d",
+        "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly",
+        "/etc/cron.monthly", "/var/spool/cron/crontabs")]
     if path.is_symlink() or not (path == m.p("/etc/crontab")
             or any(is_within(path, d) for d in allowed_dirs)):
         raise ManagerError(
@@ -7333,20 +8005,48 @@ def switch_worker(m, file_path, version, allow_missing=False):
     refs = php_refs(text)
     if not allow_missing:
         for ref in refs:
-            old = m.find_installed(ref) if ref != "default" else None
+            if ref == "default":
+                if m.default_cli().get("unverified"):
+                    raise ManagerError(
+                        "Worker uses default php but the current "
+                        "CLI is unverified; parity cannot be "
+                        "checked. Refusing (pass "
+                        "--allow-missing-extensions to override)", 3)
+                continue
+            old = m.find_installed(ref)
+            if old is None and ref not in (version,
+                                           branch_of(version)):
+                raise ManagerError(
+                    f"Worker references PHP {ref} which is not a "
+                    "verified install; parity cannot be checked. "
+                    "Refusing (pass --allow-missing-extensions "
+                    "to override)", 3)
             if old and old["version"] != version:
                 missing = m.missing_extensions(old["version"], version)
                 if missing:
                     raise ManagerError(m.t("err_missing_ext_block",
                                            list=", ".join(missing)), 3)
     new_binary = row["binary"]
+    new_fpm = (str(m.prefix(version) / "sbin" / "php-fpm")
+               if row["kind"] == "managed"
+               else f"/usr/sbin/php-fpm{branch_of(version)}")
+    # php-fpm refs map to the FPM binary, never to CLI php.
     new_text = re.sub(
-        r"/opt/php-\d+\.\d+\.\d+/(?:bin/php|sbin/php-fpm)",
-        new_binary, text)
-    new_text = re.sub(r"/usr/(?:bin|sbin)/php(?:-fpm)?\d+\.\d+\b",
+        r"/opt/php-\d+\.\d+\.\d+/sbin/php-fpm", new_fpm, text)
+    new_text = re.sub(r"/opt/php-\d+\.\d+\.\d+/bin/php",
                       new_binary, new_text)
-    new_text = re.sub(r"(?<![\w/.-])php(?:-fpm)?\d+\.\d+\b",
+    new_text = re.sub(r"/usr/sbin/php-fpm\d+\.\d+\b",
+                      new_fpm, new_text)
+    new_text = re.sub(r"/usr/bin/php(?:-cgi)?\d+\.\d+\b",
                       new_binary, new_text)
+    new_text = re.sub(r"(?<![\w/.-])php-fpm\d+\.\d+\b",
+                      new_fpm, new_text)
+    new_text = re.sub(r"(?<![\w/.-])php(?:-cgi)?\d+\.\d+\b",
+                      new_binary, new_text)
+    new_text = re.sub(
+        r"/run/php(?:-src-\d+\.\d+\.\d+)?/php\d+\.\d+-fpm\.sock"
+        r"|/run/php/php\d+\.\d+-fpm\.sock",
+        m.socket_path(version), new_text)
     new_text = re.sub(r"php\d+\.\d+-fpm\.sock",
                       Path(m.socket_path(version)).name, new_text)
     if "default" in refs:
@@ -7366,9 +8066,10 @@ def switch_worker(m, file_path, version, allow_missing=False):
             "after rewrite; refusing partial switch", 3)
     backup = Backup(m, "switch-worker")
     backup.snapshot(path)
-    if path.suffix == ".service":
+    if path.suffix in (".service", ".timer", ".socket", ".path"):
         unit = path.name
-    elif path.parent.name.endswith(".service.d"):
+    elif re.search(r"\.(?:service|timer|socket|path)\.d$",
+                   path.parent.name):
         unit = path.parent.name[:-2]
     else:
         unit = None
@@ -7392,7 +8093,8 @@ def switch_worker(m, file_path, version, allow_missing=False):
                            privileged=True, check=False, capture=True)
             if result.returncode != 0:
                 raise ManagerError("systemctl daemon-reload failed", 4)
-            if m.service_state(unit)["active"]:
+            if unit.endswith(".service") \
+                    and m.service_state(unit)["active"]:
                 result = m.service("restart", unit)
                 if result.returncode != 0 \
                         or not m.service_state(unit)["active"]:
@@ -7438,7 +8140,8 @@ def extension_dir(m, version):
     return Path(out) if out else None
 
 
-def set_extension(m, version, extension, enable):
+def set_extension(m, version, extension, enable,
+                  force_reload=False):
     m.preflight_mutating(need_systemd=True)
     if not EXT_RE.fullmatch(extension):
         raise ManagerError(f"Invalid extension name: {extension}", 2)
@@ -7461,7 +8164,8 @@ def set_extension(m, version, extension, enable):
         if enable:
             ext_dir = extension_dir(m, version)
             so = ext_dir / f"{ext}.so" if ext_dir else None
-            if ext in m.extensions(version):
+            if ext in m.extensions(version) and conf.exists() \
+                    and not force_reload:
                 print(f"{ext} already loaded in PHP {version}.")
                 return None
             if not so or not so.exists():
@@ -7469,13 +8173,19 @@ def set_extension(m, version, extension, enable):
                                        extension=ext), 3)
             directive = "zend_extension" if ext in ("opcache", "xdebug") \
                 else "extension"
-            m.write_system_file(conf, f"{directive}={ext}.so\n")
+            if not conf.exists():
+                m.write_system_file(conf, f"{directive}={ext}.so\n")
         else:
             if conf.exists():
                 m.remove_system_path(conf)
+            elif ext in m.extensions(version):
+                raise ManagerError(
+                    f"{ext} is loaded for PHP {version} but has no "
+                    "managed ini (built-in or loaded via another "
+                    "ini); it cannot be disabled here and claiming "
+                    "success would be false", 3)
             else:
-                print(f"{ext} has no managed ini for PHP {version}; "
-                      "it may be built-in and cannot be disabled.")
+                print(f"{ext} is not loaded for PHP {version}.")
                 return None
         loaded = ext in m.extensions(version)
         if enable and not loaded:
@@ -7612,7 +8322,9 @@ def install_pecl(m, version, extension, expected_sha256=None):
     # stage and install only the validated .so artifact.
     build_pecl_tarball(m, version, name, pin,
                        expected_sha256=expected_sha256)
-    return set_extension(m, version, name, True)
+    # The .so was just replaced: FPM must reload onto it now and
+    # verify, not crash at the next restart/reboot.
+    return set_extension(m, version, name, True, force_reload=True)
 
 
 def build_pecl_tarball(m, version, name, pin, expected_sha256):
@@ -7909,6 +8621,13 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
     if policy == "disable":
         backup = Backup(m, "disable")
         backup.snapshot_service(unit)
+        socket_unit = f"php{branch_of(version)}-fpm.socket" \
+            if row["kind"] == "apt" else None
+        if socket_unit and not m.sandbox and m.service_state(
+                socket_unit)["load_state"] == "not-found":
+            socket_unit = None
+        if socket_unit:
+            backup.snapshot_service(socket_unit)
         if m.dry_run:
             print(m.t("dry_run"))
             print(f"  systemctl disable --now {unit}"
@@ -7916,11 +8635,16 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
             return None
         backup.save()
         try:
-            for action in ("disable", "stop") + (("mask",) if mask else ()):
-                result = m.service(action, unit)
-                if result.returncode != 0 and not m.sandbox:
-                    raise ManagerError(
-                        f"systemctl {action} {unit} failed", 4)
+            # Socket first: otherwise socket activation can
+            # restart the service between stop and socket stop.
+            units = ([socket_unit] if socket_unit else []) + [unit]
+            for target in units:
+                for action in ("disable", "stop") + \
+                        (("mask",) if mask else ()):
+                    result = m.service(action, target)
+                    if result.returncode != 0 and not m.sandbox:
+                        raise ManagerError(
+                            f"systemctl {action} {target} failed", 4)
             if not m.sandbox:
                 state = m.service_state(unit)
                 want = "masked" if mask else "disabled"
@@ -8092,7 +8816,25 @@ def health(m):
                      "detail": (result.stderr or "")[-300:]})
                 report["ok"] = report["ok"] and ok
             socket = Path(m.socket_path(row["version"]))
-            if m.systemd_running():
+            if row["kind"] == "apt" and m.systemd_running():
+                unit = m.unit_name(row["version"])
+                state = m.service_state(unit)
+                if state["unit_file_state"] in ("disabled",
+                                                "masked") \
+                        and not state["active"]:
+                    failures = []  # intentionally retired/kept
+                else:
+                    failures = verify_fpm_sockets(m, unit) \
+                        if state["active"] else [
+                            f"{unit} not active "
+                            f"({state['active_state']})"]
+                ok = not failures
+                report["checks"].append(
+                    {"name": f"php {row['version']} FPM runtime",
+                     "ok": ok,
+                     "detail": "; ".join(failures) or str(socket)})
+                report["ok"] = report["ok"] and ok
+            if row["kind"] == "managed" and m.systemd_running():
                 unit = m.unit_name(row["version"])
                 state = m.service_state(unit)
                 failures = verify_fpm_sockets(m, unit) \
@@ -8118,6 +8860,7 @@ def health(m):
                 {"name": "nginx runtime", "ok": ok,
                  "detail": state["active_state"]})
             report["ok"] = report["ok"] and ok
+    report["ok"] = all(check["ok"] for check in report["checks"])
     return report
 
 
@@ -8171,6 +8914,10 @@ def print_inventory(m, data):
             print(f"    unit={row.get('unit')} socket={row.get('socket')}")
             print(f"    consumers={', '.join(row.get('consumers') or []) or '-'}")
             print(f"    extensions={len(row.get('extensions') or [])}")
+    if data.get("apache_present_not_managed"):
+        print("WARNING: Apache present (/etc/apache2) and NOT "
+              "managed by php-manager; its PHP use blocks retire "
+              "but is not switched by this tool.")
     print(m.t("sites") + ":")
     for site in data["sites"]:
         print(f"- {site['server_name']} root={site['root']} "
@@ -8236,8 +8983,7 @@ def interactive(m):
                     with journaled_mutation(m, "switch-cli"):
                         switch_cli(m, release["version"])
                 if ask_yes(m, "ask_switch_sites"):
-                    with journaled_mutation(m, "switch-sites"):
-                        switch_all_sites(m, release["version"])
+                    switch_all_sites(m, release["version"])
             elif choice == "3":
                 version = ask(m, "ask_version")
                 with journaled_mutation(m, "switch-cli"):
@@ -8265,6 +9011,10 @@ def interactive(m):
                           else m.t("no_missing_extensions"))
                 elif action in ("3", "4"):
                     extension = ask(m, "ask_extension")
+                    if action == "4" and not ask_yes(
+                            m, "confirm_yes"):
+                        print(m.t("cancelled"))
+                        continue
                     with journaled_mutation(m, "extension"):
                         set_extension(m, version, extension,
                                       action == "3")
@@ -8299,6 +9049,9 @@ def interactive(m):
                 if policy == "1":
                     retire_old(m, version, "keep")
                 elif policy == "2":
+                    if not ask_yes(m, "confirm_yes"):
+                        print(m.t("cancelled"))
+                        continue
                     with journaled_mutation(m, "retire"):
                         retire_old(m, version, "disable")
                 elif policy == "3":
@@ -8342,6 +9095,8 @@ def build_parser(lang):
         "PHP_MANAGER_ROOT", "/"),
         help="sandbox root prefix (testing); default /")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--version", action="version",
+                        version="php-manager 1.1 (Ubuntu+Nginx)")
     sub = parser.add_subparsers(dest="command")
 
     def add(name, **kw):
@@ -8398,6 +9153,8 @@ def build_parser(lang):
                                                    "disable", "pecl"])
     p.add_argument("version"); p.add_argument("extension", nargs="?")
     p.add_argument("--from-version")
+    p.add_argument("--confirm",
+                   help="disable requires DISABLE-EXT-<name>")
     p.add_argument("--sha256", required=False,
                    help="operator-pinned PECL tarball SHA-256 "
                         "(mandatory for pecl, SEC-029)")
@@ -8420,6 +9177,11 @@ def build_parser(lang):
     p.add_argument("--confirm-third-party-apt")
     p = add("recover")
     p.add_argument("--confirm-third-party-apt")
+    p.add_argument("--abandon", action="store_true",
+                   help="give up recovery of a wedged journal "
+                        "(backups kept); needs --confirm "
+                        "ABANDON-<tx12>")
+    p.add_argument("--confirm")
     p = add("retire"); p.add_argument("version")
     p.add_argument("--policy", choices=["keep", "disable", "remove"],
                    required=True)
@@ -8452,7 +9214,11 @@ def main(argv=None):
         return 2
     parser = build_parser(lang)
     args = parser.parse_args(argv)
-    if args.lang and not args.dry_run:
+    read_only = args.command in ("inventory", "discover", "plan",
+                                 "backups", "health") or (
+        args.command == "extensions"
+        and getattr(args, "action", None) in ("list", "check"))
+    if args.lang and not args.dry_run and not read_only:
         save_lang(args.lang)
     m = Manager(root=args.root, lang=lang, dry_run=args.dry_run)
     m.lang_explicit = lang_explicit
@@ -8468,11 +9234,19 @@ def main(argv=None):
         args.command == "extensions"
         and getattr(args, "action", None) in ("enable", "disable", "pecl"))
     try:
-        if (mutating or args.command is None) and not args.dry_run:
+        if mutating and not args.dry_run:
             m.require_root_for_mutation()
             m.acquire_lock()
         if args.command is None:
-            m.preflight_mutating()
+            if not args.dry_run and (m.sandbox
+                                     or os.geteuid() == 0):
+                m.require_root_for_mutation()
+                m.acquire_lock()
+                m.preflight_mutating()
+            else:
+                print("Read-only menu (not root): inventory/health "
+                      "work; mutating actions will refuse. Run "
+                      "with sudo for changes.")
             return interactive(m)
         if args.command == "inventory":
             data = m.inventory()
@@ -8531,10 +9305,9 @@ def main(argv=None):
                               f"{site['server_name']} to "
                               f"{release['version']} preserving pool")
                 else:
-                    with journaled_mutation(m, "switch-sites"):
-                        switch_all_sites(
-                            m, release["version"],
-                            allow_missing=args.allow_missing_extensions)
+                    switch_all_sites(
+                        m, release["version"],
+                        allow_missing=args.allow_missing_extensions)
         elif args.command == "setup-fpm":
             m.preflight_mutating()
             with journaled_mutation(m, "setup-fpm"):
@@ -8550,7 +9323,11 @@ def main(argv=None):
                             allow_missing=args.allow_missing_extensions,
                             verify_url=args.verify_url)
         elif args.command == "create-site":
-            with journaled_mutation(m, "create-site"):
+            with journaled_mutation(
+                    m, "create-site",
+                    extra_paths=(args.root_dir,
+                                 args.root_dir.rstrip("/")
+                                 + "/index.php")):
                 create_site(m, args.name, args.root_dir, args.port,
                             args.version)
         elif args.command == "switch-worker":
@@ -8570,6 +9347,14 @@ def main(argv=None):
             elif args.action in ("enable", "disable"):
                 if not args.extension:
                     parser.error("extension name required")
+                if args.action == "disable" and not args.dry_run \
+                        and args.confirm != \
+                        f"DISABLE-EXT-{args.extension.lower()}":
+                    raise ManagerError(
+                        "Disabling an extension restarts FPM and "
+                        "can break sites using it; confirm with "
+                        f"--confirm DISABLE-EXT-"
+                        f"{args.extension.lower()}", 3)
                 m.preflight_mutating()
                 with journaled_mutation(m, "extension"):
                     set_extension(m, args.version, args.extension,
@@ -8588,6 +9373,12 @@ def main(argv=None):
                 apply_tune(m, args.version,
                            max_children=args.max_children)
         elif args.command == "backup":
+            if not args.dry_run and (m.journal_path.exists()
+                                     or m.journal_path.is_symlink()):
+                raise ManagerError(
+                    "Unfinished transaction journal exists; run "
+                    "'php-manager recover' before taking a manual "
+                    "backup of a half-mutated state", 3)
             backup = Backup(m, "manual")
             for path in ("/etc/nginx", "/etc/php", "/etc/systemd/system",
                          "/etc/supervisor", "/etc/cron.d"):
@@ -8608,8 +9399,13 @@ def main(argv=None):
                 if scope:
                     backup.snapshot_apt_state(scope)
             backup_id = backup.save()
-            print(json.dumps({"id": backup_id}) if args.json
-                  else m.t("backup_created", id=backup_id))
+            if args.dry_run:
+                print(json.dumps({"id": None, "dry_run": True})
+                      if args.json else
+                      "[dry-run] no backup created")
+            else:
+                print(json.dumps({"id": backup_id}) if args.json
+                      else m.t("backup_created", id=backup_id))
         elif args.command == "backups":
             rows = list_backups(m)
             if args.json:
@@ -8633,9 +9429,20 @@ def main(argv=None):
                            allow_legacy=args.allow_legacy_backup)
             print(m.t("rollback_done", id=args.backup_id))
         elif args.command == "recover":
-            recover_transaction(m)
+            if args.abandon:
+                abandon_journal(m, confirm=args.confirm)
+            else:
+                recover_transaction(m)
         elif args.command == "retire":
-            if args.policy == "remove" and not m.is_managed(
+            if args.policy == "disable" and not args.dry_run \
+                    and args.confirm != f"DISABLE-{args.version}":
+                raise ManagerError(
+                    "retire disable stops the FPM service; "
+                    f"confirm with --confirm DISABLE-{args.version}",
+                    3)
+            if args.policy == "keep":
+                retire_old(m, args.version, "keep")
+            elif args.policy == "remove" and not m.is_managed(
                     args.version):
                 # APT remove journals itself (APT transaction).
                 retire_old(m, args.version, args.policy,

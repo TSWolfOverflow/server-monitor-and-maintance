@@ -27,7 +27,7 @@ Menu đánh số, default an toàn, hiển thị version hiện tại và target
 - M4: performance/security profiles, update checks, reports.
 - M5: VM integration matrix, failure injection, reboot, rollback; chỉ sau đó đánh dấu production-ready.
 
-Hiện là đặc tả, chưa có implementation mới. Giữ script PHP 8.5 cũ cho đến khi có replacement đã kiểm thử.
+Implementation V1: `scripts/ubuntu-nginx/php-manager.py` (xem docs/php-manager.md). Script cũ giữ làm wrapper tương thích.
 
 ## Localization (bat buoc)
 - Ho tro en (English) va vi (Tieng Viet khong dau, ASCII) ngay tu M1. Mac dinh en; cho chon ngon ngu khi mo console va doi trong menu Settings.
@@ -35,4 +35,4 @@ Hiện là đặc tả, chưa có implementation mới. Giữ script PHP 8.5 cũ
 - Uu tien --lang en|vi > cau hinh nguoi dung > en. Luu lua chon theo user, khong ghi de cau hinh he thong. Non-interactive khong hoi ngon ngu.
 - Giu nguyen command, path, version, error code va output goc cua cong cu ben ngoai; khong dich du lieu ky thuat. Log co ma su kien on dinh; JSON output khong phu thuoc ngon ngu.
 - Kiem thu key parity, placeholder parity, ASCII vi, fallback, menu navigation va confirmation. Them ngon ngu moi bang catalog va registry, khong sua logic nghiep vu.
-- Day la yeu cau thiet ke, chua co runtime i18n.
+- Runtime i18n da co: locales/en.json va locales/vi.json, test parity/ASCII trong tests/.

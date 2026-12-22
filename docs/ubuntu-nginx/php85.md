@@ -1,3 +1,8 @@
+> **SUPERSEDED / ĐÃ THAY THẾ:** Hướng dẫn thủ công này dùng layout
+> `/etc/php-custom` cũ. Dùng PHP Lifecycle Manager V1
+> ([docs/php-manager.md](../php-manager.md)) với layout
+> `/opt/php-<version>/etc`. Nội dung dưới đây chỉ để tham khảo lịch sử.
+
 # PHP 8.5 — Ubuntu + Nginx
 
 Phạm vi: Ubuntu 24.04 LTS, systemd, Nginx, PHP-FPM. Các bản Ubuntu khác cần kiểm tra dependency. Chưa chạy thử trên máy đích.

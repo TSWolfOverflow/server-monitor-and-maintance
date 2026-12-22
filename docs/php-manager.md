@@ -1,0 +1,113 @@
+# PHP Lifecycle Manager V1 — Huong dan su dung / User guide
+
+Ubuntu + Nginx only in V1. Other operating systems and web servers are
+planned, not supported. / V1 chi ho tro Ubuntu + Nginx.
+
+## Cai dat cong cu / Install the tool
+
+```bash
+git clone https://github.com/TSWolfOverflow/server-monitor-and-maintance.git
+cd server-monitor-and-maintance
+python3 scripts/ubuntu-nginx/php-manager.py --lang vi   # console tieng Viet khong dau
+python3 scripts/ubuntu-nginx/php-manager.py --lang en   # English console
+```
+
+Run it as a normal sudo-capable user, or as root. Do not use it on
+managed hosting / control panels (cPanel, Plesk, DirectAdmin, Hestia,
+aaPanel, CyberCP): the tool detects them and stops.
+
+## Cach hoat dong / How it works
+
+- Versions are discovered live from the official
+  `https://www.php.net/releases/active.php?json` (supported branches,
+  latest patch per branch, SHA-256). No PHP version is hardcoded.
+  Unsupported/EOL versions need `--allow-unsupported`.
+- Each PHP is built from the official tarball (SHA-256 verified before
+  extraction; optional GPG with `--gpg-keyring`) and installed
+  side-by-side in `/opt/php-<version>` with its own `etc/php.ini`,
+  `etc/conf.d`, `etc/pool.d`, FPM unit `php-src-<version>-fpm.service`
+  and socket `/run/php-src-<version>/fpm.sock`. APT PHP is never
+  overwritten. Build runs as an unprivileged user; only the final
+  install/service steps are privileged.
+- Nothing is switched automatically. CLI, each website and each worker
+  are switched by explicit commands. Every switch checks extension
+  parity and consumers first, backs up, verifies, and rolls back on
+  failure. Backups live in `/var/backups/php-manager/<id>` with a
+  `manifest.json` (file hashes, service and alternatives state).
+
+## Lenh chinh / Main commands
+
+```bash
+M="python3 scripts/ubuntu-nginx/php-manager.py"
+
+$M inventory                 # CLI/FPM/sites/workers/extensions/consumers
+$M discover                  # supported branches from php.net
+$M plan --branch 8.6         # dry plan: target, sites, missing extensions
+$M dependencies --with-nginx # build libraries (+ Nginx if missing)
+$M install --branch 8.6 --install-deps        # fresh install, side-by-side
+$M upgrade --branch 8.6 --switch-cli          # install + switch CLI
+$M setup-fpm 8.6.1 --pools-from 8.3.6         # FPM unit/pools from old PHP
+$M switch-cli 8.6.1
+$M switch-site example.com 8.6.1 --verify-url http://127.0.0.1/
+$M create-site mysite --root-dir /var/www/mysite --port 8080 --version 8.6.1
+$M switch-worker /etc/systemd/system/queue.service 8.6.1
+$M switch-worker /etc/supervisor/conf.d/worker.conf 8.6.1
+$M switch-worker /etc/cron.d/app 8.6.1
+$M extensions list 8.6.1
+$M extensions check 8.6.1 --from-version 8.3.6
+$M extensions enable 8.6.1 redis        # shared .so already present
+$M extensions disable 8.6.1 redis
+$M extensions pecl 8.6.1 redis          # compile from PECL, then enable
+$M tune 8.6.1                           # security/performance profile
+$M backup && $M backups
+$M rollback <backup-id> --confirm ROLLBACK-<backup-id>
+$M retire 8.3.6 --policy keep
+$M retire 8.3.6 --policy disable        # FPM off, CLI binary stays
+$M retire 8.3.6 --policy remove --confirm REMOVE-8.3.6 --allow-apt-remove
+$M health
+$M --dry-run install --branch 8.6       # print plan, change nothing
+```
+
+Version numbers above are examples only; use `discover` for current ones.
+
+## Nang cap an toan / Safe upgrade order
+
+1. `inventory` + `plan` — note sites, workers, cron, missing extensions.
+2. `backup`.
+3. `install`/`upgrade` the new PHP side-by-side. Old PHP keeps serving.
+4. `extensions check` — install missing extensions (PECL) before cutover.
+   Cutover is blocked while required extensions are missing, unless you
+   explicitly pass `--allow-missing-extensions`.
+5. Switch one website, verify HTTP/logs, then the rest.
+6. Switch CLI and workers (systemd/Supervisor/cron), restart, verify.
+7. Keep the old PHP for a rollback window. `retire --policy disable`
+   only works when no consumer references it anymore; `remove` needs a
+   typed confirmation, backs up config first, and for APT PHP simulates
+   the removal and refuses if non-PHP packages would be removed.
+   APT removal is `apt-get remove`, never purge, so config remains.
+8. If anything fails: `rollback <backup-id> --confirm ROLLBACK-<id>`.
+
+## Bao mat / hieu nang / Security & performance profile
+
+`tune` writes `conf.d/90-php-manager.ini`: `expose_php=Off`,
+`display_errors=Off`, `allow_url_include=Off`, `cgi.fix_pathinfo=0`,
+strict/httponly session cookies, OPcache on with memory sized from RAM,
+realpath cache. Pools use `clear_env=yes`,
+`security.limit_extensions=.php`, socket mode `0660`, `pm=ondemand`
+with `pm.max_children` estimated from RAM (override with
+`--max-children`). This is a conservative starting profile, not a
+benchmark claim; measure your workload before/after.
+
+## Gioi han V1 / V1 limits
+
+- Ubuntu + Nginx only. Verified on Ubuntu 24.04; other Ubuntu releases
+  warn as unverified.
+- Websites using `upstream {}`, variables or includes for
+  `fastcgi_pass` are detected and refused; switch those manually.
+- GPG verification is optional and needs an operator-supplied keyring
+  with trusted release-manager keys; SHA-256 from php.net is always
+  verified.
+- Rollback restores config/service/CLI state and managed installs; it
+  does not roll back application data or databases.
+- No automatic purge, no wildcard deletion, no production deployment.
+  Test on staging first.

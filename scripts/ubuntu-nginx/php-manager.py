@@ -512,6 +512,19 @@ def manifest_integrity(manager, manifest, create_key=False):
     return hmac.new(key, canonical, hashlib.sha256).hexdigest()
 
 
+def journal_integrity(manager, journal, create_key=False):
+    """SEC-016: HMAC for the rollback journal, domain-separated
+    from backup manifests so tags cannot be transplanted."""
+    key = _manifest_key(manager, create=create_key)
+    if key is None:
+        return None
+    body = {k: v for k, v in journal.items() if k != "integrity"}
+    canonical = json.dumps(body, sort_keys=True,
+                           separators=(",", ":")).encode()
+    return hmac.new(key, b"php-manager:rollback-journal:v1\0"
+                    + canonical, hashlib.sha256).hexdigest()
+
+
 def resource_of(manager, path):
     """SEC-011: classify a managed path into its resource scope."""
     rel = str(path)
@@ -542,6 +555,39 @@ def is_within(path, root):
         return False
 
 
+def restore_path_allowed(manager, path):
+    """SEC-001/016: the exact path scope a rollback may touch."""
+    root = Path(manager.root).resolve(strict=False)
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts \
+            or not is_within(path, root) \
+            or path.resolve(strict=False) == root:
+        return False
+    rel = "/" + str(path.resolve(strict=False).relative_to(root)) \
+        if manager.sandbox else str(path)
+    allowed = ("/etc/nginx/", "/etc/php/", "/etc/supervisor/",
+               "/etc/cron.d/", "/var/www/", "/opt/php-")
+    if not (rel.startswith(allowed)
+            or rel in ("/etc/crontab", "/usr/local/bin/php",
+                       "/etc/nginx", "/etc/php",
+                       "/etc/systemd/system", "/etc/supervisor",
+                       "/etc/cron.d")
+            or re.fullmatch(
+                r"/etc/systemd/system/[A-Za-z0-9_.@-]+\.service", rel)):
+        return False
+    if rel in ("/etc/passwd", "/etc/shadow", "/etc/sudoers") \
+            or "/.ssh/" in rel:
+        return False
+    return True
+
+
+def _rel_path(manager, path):
+    root = Path(manager.root).resolve(strict=False)
+    if manager.sandbox:
+        return "/" + str(Path(path).resolve(strict=False).relative_to(root))
+    return str(path)
+
+
 def validate_version(version, branch_ok=False):
     text = str(version)
     if VERSION_RE.fullmatch(text) or (branch_ok and BRANCH_RE.fullmatch(text)):
@@ -561,7 +607,10 @@ class Backup:
             raise ManagerError(f"Invalid backup operation: {operation}", 2)
         self.m = manager
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        self.id = f"{stamp}-{operation}-{os.getpid()}"
+        # Random suffix: two backups in the same second/process
+        # must never collide on disk.
+        self.id = (f"{stamp}-{operation}-{os.getpid()}"
+                   f"{secrets.randbelow(1000000):06d}")
         self.operation = operation
         self.dir = manager.backup_root / self.id
         self.entries = []
@@ -571,6 +620,7 @@ class Backup:
     def _ensure(self):
         if self.m.dry_run:
             return
+        self.m.require_root_for_mutation()
         self.m.ensure_state_dirs()
         for directory in (self.dir, self.dir / "files"):
             if directory.is_symlink():
@@ -620,19 +670,12 @@ class Backup:
                      f"backup of {path}")])
                 self._ensure()
                 copy = self.dir / "files" / str(len(self.entries))
-                try:
-                    # SEC-014: verified copy, checksum after copy.
-                    copy_stream_verified(path, copy,
-                                         expected_sha256=file_digest(path))
-                except PermissionError:
-                    self.m.run(["cp", "-a", "--", str(path), str(copy)],
-                               privileged=True)
-                    self.m.run(["chown", f"{os.getuid()}:{os.getgid()}",
-                                str(copy)], privileged=True)
-                    if file_digest(copy) != file_digest(path):
-                        copy.unlink(missing_ok=True)
-                        raise ManagerError(
-                            f"Backup copy checksum mismatch for {path}", 4)
+                # SEC-014/015: verified copy only. Mutating work runs
+                # as root (see require_root_for_mutation), so there is
+                # no privileged cp -a fallback from a path another
+                # user could race or replace.
+                copy_stream_verified(path, copy,
+                                     expected_sha256=file_digest(path))
                 copy.chmod(0o600)
                 self._space_items.append(
                     (self.m.backup_root, info.st_size,
@@ -646,19 +689,65 @@ class Backup:
     def snapshot_service(self, unit):
         if not UNIT_RE.fullmatch(unit):
             raise ManagerError(f"Invalid systemd unit: {unit!r}", 2)
-        if not any(e.get("kind") == "service" and e.get("unit") == unit
-                   for e in self.entries):
-            self.entries.append({"kind": "service", "unit": unit,
-                                 **self.m.service_state(unit)})
+        if any(e.get("kind") == "service" and e.get("unit") == unit
+               for e in self.entries):
+            return
+        if not self.m.sandbox and not self.m.dry_run \
+                and not self.m.systemd_running():
+            raise ManagerError(
+                "systemd is not running; cannot snapshot exact "
+                f"runtime state for {unit} (SEC-017)", 3)
+        state = self.m.service_state(unit)
+        deadline = time.time() + 5
+        while state.get("active_state") in (
+                "activating", "deactivating", "reloading") \
+                and time.time() < deadline:
+            time.sleep(0.2)
+            state = self.m.service_state(unit)
+        if state.get("active_state") in (
+                "activating", "deactivating", "reloading"):
+            raise ManagerError(
+                f"{unit} is {state['active_state']}; refusing to "
+                "snapshot a transient runtime state", 3)
+        self.entries.append({"kind": "service", "unit": unit, **state})
 
     def snapshot_alternatives(self):
         if not any(e.get("kind") == "alternatives" for e in self.entries):
             self.entries.append({"kind": "alternatives",
-                                 "target": self.m.alternatives_target()})
+                                 **self.m.alternatives_state()})
+
+    def snapshot_supervisor(self, program):
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", program):
+            raise ManagerError(f"Invalid supervisor program: {program!r}", 2)
+        if not any(e.get("kind") == "supervisor"
+                   and e.get("program") == program for e in self.entries):
+            self.entries.append({"kind": "supervisor", "program": program,
+                                 "state": supervisor_state(self.m, program)})
 
     def record_apt_removed(self, packages):
         # packages: [{"name": ..., "version": ...}] exact pins (SEC-004).
         self.entries.append({"kind": "apt_removed", "packages": packages})
+
+    def snapshot_apt_state(self, names, artifacts=None):
+        """SEC-018: exact desired APT state for a package scope."""
+        entry = {"kind": "apt_state",
+                 "packages": apt_state_snapshot(self.m, names)}
+        if artifacts:
+            entry["artifacts"] = artifacts
+        # One apt_state entry per backup; merge scopes if called twice.
+        for existing in self.entries:
+            if existing.get("kind") == "apt_state":
+                by_name = {pkg["name"]: pkg
+                           for pkg in existing["packages"]}
+                for pkg in entry["packages"]:
+                    by_name[pkg["name"]] = pkg
+                existing["packages"] = [by_name[name]
+                                        for name in sorted(by_name)]
+                if artifacts:
+                    existing["artifacts"] = artifacts
+                return existing
+        self.entries.append(entry)
+        return entry
 
     def save(self):
         if self.m.dry_run:
@@ -777,7 +866,14 @@ class Manager:
             return subprocess.CompletedProcess(cmd, 0, "", "")
         argv = cmd
         if privileged and not self.sandbox and os.geteuid() != 0:
-            argv = ["sudo", "--"] + cmd
+            # SEC-015: per-command sudo is disabled. The supported
+            # sudo mode is elevating the whole process
+            # (`sudo php-manager ...`, euid 0, build still runs as
+            # SUDO_USER), which is exactly the root code path.
+            raise ManagerError(
+                "Privileged operation requires running php-manager as "
+                "root (use: sudo php-manager ...); per-command sudo "
+                "mode is disabled for safety", 3)
         if env is None and privileged and not self.sandbox:
             env = {k: v for k, v in os.environ.items()
                    if k not in ("LD_PRELOAD", "LD_LIBRARY_PATH",
@@ -806,54 +902,30 @@ class Manager:
         if self.dry_run:
             print(f"  [dry-run] write {path}")
             return
-        if self.sandbox or os.geteuid() == 0:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if path.parent.is_symlink() and not self.sandbox:
-                # Writing through a symlinked system dir is how a planted
-                # link redirects a privileged write; refuse on real hosts.
-                raise ManagerError(
-                    f"Refusing write through symlinked dir: {path.parent}", 4)
-            fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
-                                            prefix=".php-manager-")
-            try:
-                with os.fdopen(fd, "wb") as handle:
-                    write_all(handle.fileno(), content.encode("utf-8"))
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.chmod(tmp_name, mode)
-                # SEC-014: verify bytes before the atomic replace.
-                if Path(tmp_name).read_bytes() != content.encode("utf-8"):
-                    raise ManagerError(
-                        f"Partial write detected for {path}", 4)
-                os.replace(tmp_name, path)  # atomic; never follows symlink
-                fsync_dir(path.parent)
-            except BaseException:
-                Path(tmp_name).unlink(missing_ok=True)
-                raise
-            return
-        # SEC-012: sudo path gets the same verification as root:
-        # install to a temp name beside the target, checksum it, then
-        # rename atomically and checksum the result.
-        with tempfile.NamedTemporaryFile("wb", delete=False) as tmp:
-            write_all(tmp.fileno(), content.encode("utf-8"))
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            tmp_path = tmp.name
-        staged = path.parent / f".{path.name}.php-manager-{os.getpid()}"
+        self.require_root_for_mutation()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.parent.is_symlink() and not self.sandbox:
+            # Writing through a symlinked system dir is how a planted
+            # link redirects a privileged write; refuse on real hosts.
+            raise ManagerError(
+                f"Refusing write through symlinked dir: {path.parent}", 4)
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
+                                        prefix=".php-manager-")
         try:
-            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            self.run(["install", "-D", "-m", oct(mode)[2:], tmp_path,
-                      str(staged)], privileged=True)
-            self._verify_privileged_file(staged, digest)
-            self.run(["mv", "--", str(staged), str(path)],
-                     privileged=True)
-            self._verify_privileged_file(path, digest)
+            with os.fdopen(fd, "wb") as handle:
+                write_all(handle.fileno(), content.encode("utf-8"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, mode)
+            # SEC-014: verify bytes before the atomic replace.
+            if Path(tmp_name).read_bytes() != content.encode("utf-8"):
+                raise ManagerError(
+                    f"Partial write detected for {path}", 4)
+            os.replace(tmp_name, path)  # atomic; never follows symlink
+            fsync_dir(path.parent)
         except BaseException:
-            self.run(["rm", "-f", "--", str(staged)], privileged=True,
-                     check=False, capture=True)
+            Path(tmp_name).unlink(missing_ok=True)
             raise
-        finally:
-            os.unlink(tmp_path)
 
     def _verify_privileged_file(self, path, expected_sha256):
         """Checksum a root-owned file after a sudo install (SEC-012/014).
@@ -871,23 +943,35 @@ class Manager:
                 f"Checksum mismatch after privileged install: {path}", 4)
 
     def remove_system_path(self, path):
+        """SEC-015/016: deletion only inside the managed namespace,
+        never a generic rm -rf authorization."""
         path = Path(path)
-        if not is_within(path, self.root) \
-                or path.resolve(strict=False) == Path(self.root).resolve(
-                    strict=False) \
-                or len(path.resolve(strict=False).relative_to(
-                    Path(self.root).resolve(strict=False)).parts) < 2:
+        rel = _rel_path(self, path) if is_within(path, self.root) \
+            else ""
+        allowed = (restore_path_allowed(self, path) and rel not in (
+            "/etc/nginx", "/etc/php", "/etc/systemd/system",
+            "/etc/supervisor", "/etc/cron.d", "/var/www")) or bool(
+            re.fullmatch(r"/opt/\.php-\d+\.\d+\.\d+\.tmp-\d+", rel)
+            or re.fullmatch(
+                r"/etc/systemd/system/\..+\.(?:restore|pre-rollback)"
+                r"-[a-f0-9]{12}", rel)
+            or re.fullmatch(
+                r"/usr/local/bin/\..+\.(?:restore|pre-rollback)"
+                r"-[a-f0-9]{12}", rel)
+            or (re.fullmatch(
+                    r"\..+\.(?:restore|pre-rollback)-[a-f0-9]{12}",
+                    path.name)
+                and len(Path(rel).parts) >= 3))
+        if not allowed:
             raise ManagerError(f"Refusing to remove unsafe path: {path}", 4)
         if self.dry_run:
             print(f"  [dry-run] remove {path}")
             return
-        if self.sandbox or os.geteuid() == 0:
-            if path.is_symlink() or path.is_file():
-                path.unlink()
-            elif path.is_dir():
-                shutil.rmtree(path)
-        else:
-            self.run(["rm", "-rf", "--", str(path)], privileged=True)
+        self.require_root_for_mutation()
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
 
     def ensure_state_dirs(self):
         if self.dry_run:
@@ -906,13 +990,9 @@ class Manager:
                     raise ManagerError(
                         f"State dir is group/world-writable: {directory}", 4)
                 continue
-            if self.sandbox or os.geteuid() == 0:
-                directory.mkdir(parents=True, exist_ok=True)
-                directory.chmod(0o700)
-            else:
-                self.run(["install", "-d", "-m", "0700", "-o",
-                          os.environ.get("USER", str(os.getuid())),
-                          str(directory)], privileged=True)
+            self.require_root_for_mutation()
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o700)
 
     def acquire_lock(self):
         if self.dry_run:
@@ -950,41 +1030,166 @@ class Manager:
     def journal_path(self):
         return self.state_dir / "rollback-journal.json"
 
+    def _validate_journal(self, data, verify_integrity=True):
+        """SEC-016: strict, HMAC-authenticated journal schema.
+
+        The journal never stores stage/trash paths. Recovery derives
+        the only deletable names from the validated backup manifest
+        paths plus the transaction IDs below, so a forged journal
+        cannot authorize deleting arbitrary paths. Legacy unsigned
+        journals are rejected, never trusted.
+        """
+        def bad(reason):
+            raise ManagerError(f"Rollback journal invalid: {reason}; "
+                               "manual recovery required", 4)
+        if not isinstance(data, dict):
+            bad("not an object")
+        expected_keys = {"schema", "kind", "transaction_id",
+                         "recovery_transaction_id", "backup_id",
+                         "pre_rollback_id", "host_id", "phase", "pid",
+                         "created_at", "integrity"}
+        # transaction_kind distinguishes a rollback (backup_id is
+        # the committed desired state) from an APT transaction
+        # (backup_id is the pre-transaction rollback backup, so a
+        # committed APT journal must not be verified against it).
+        # Journals written before the field existed are rollbacks.
+        if set(data) not in (expected_keys,
+                             expected_keys | {"transaction_kind"}):
+            bad(f"keys {sorted(set(data) ^ expected_keys)}")
+        if data.get("transaction_kind", "rollback") not in (
+                "rollback", "apt"):
+            bad("transaction_kind")
+        if data["schema"] != 1 or isinstance(data["schema"], bool) \
+                or data["kind"] != "rollback-journal":
+            bad("schema/kind")
+        for field in ("transaction_id", "recovery_transaction_id"):
+            value = data[field]
+            if value is not None and (not isinstance(value, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", value)):
+                bad(field)
+        if data["transaction_id"] is None:
+            bad("transaction_id")
+        if data["recovery_transaction_id"] == data["transaction_id"]:
+            bad("recovery transaction equals transaction")
+        for field in ("backup_id", "pre_rollback_id"):
+            if not isinstance(data[field], str) \
+                    or not BACKUP_ID_RE.fullmatch(data[field]):
+                bad(field)
+        if "-pre-rollback-" not in data["pre_rollback_id"]:
+            bad("pre_rollback_id is not a pre-rollback backup")
+        if data["backup_id"] == data["pre_rollback_id"]:
+            bad("backup_id equals pre_rollback_id")
+        if data["host_id"] != host_identity(self):
+            bad("host_id")
+        if data["phase"] not in ("prepared", "staged", "swapped",
+                                 "apt-pending", "recovering",
+                                 "recovery-failed", "committed",
+                                 "recovered"):
+            bad("phase")
+        if not isinstance(data["pid"], int) \
+                or isinstance(data["pid"], bool) \
+                or not 1 <= data["pid"] <= 4194304:
+            bad("pid")
+        try:
+            datetime.fromisoformat(str(data["created_at"]))
+        except ValueError:
+            bad("created_at")
+        if verify_integrity:
+            integrity = data["integrity"]
+            if not isinstance(integrity, str) \
+                    or not SHA_RE.fullmatch(integrity):
+                bad("integrity")
+            expected = journal_integrity(self, data)
+            if expected is None or not hmac.compare_digest(
+                    integrity.lower(), expected):
+                bad("integrity check failed")
+        return data
+
     def write_journal(self, data):
         if self.dry_run:
-            return
+            return data
+        self.require_root_for_mutation()
         self.ensure_state_dirs()
-        tmp = self.state_dir / ".rollback-journal.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-                     | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            write_all(handle.fileno(),
-                      (json.dumps(data, indent=2) + "\n").encode())
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, self.journal_path)
-        fsync_dir(self.state_dir)
+        signed = dict(data)
+        signed["integrity"] = "0" * 64
+        self._validate_journal(signed, verify_integrity=False)
+        signed["integrity"] = journal_integrity(
+            self, signed, create_key=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.state_dir), prefix=".rollback-journal-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                write_all(handle.fileno(),
+                          (json.dumps(signed, indent=2) + "\n").encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.journal_path)
+            fsync_dir(self.state_dir)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+        return signed
 
     def read_journal(self):
-        if self.journal_path.is_symlink() or not self.journal_path.exists():
+        if self.journal_path.is_symlink():
+            raise ManagerError(
+                "Rollback journal is a symlink; manual recovery "
+                "required", 4)
+        if not self.journal_path.exists():
             return None
-        info = self.journal_path.lstat()
-        if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o077:
-            raise ManagerError("Rollback journal has unsafe owner/mode", 4)
+        fd = os.open(self.journal_path,
+                     os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            data = json.loads(self.journal_path.read_text())
-        except ValueError as exc:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) \
+                    or info.st_uid not in (0, os.geteuid()) \
+                    or info.st_mode & 0o077 \
+                    or info.st_size > 64 * 1024:
+                raise ManagerError("Rollback journal has unsafe "
+                                   "owner/mode/type/size", 4)
+            raw = b""
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                raw += chunk
+                if len(raw) > 64 * 1024:
+                    raise ManagerError("Rollback journal too large", 4)
+        finally:
+            os.close(fd)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
             raise ManagerError(f"Corrupt rollback journal: {exc}", 4)
-        if not isinstance(data, dict) or data.get("host_id") != \
-                host_identity(self):
-            raise ManagerError("Rollback journal is for a different host", 4)
-        return data
+        return self._validate_journal(data)
 
     def clear_journal(self):
         if self.dry_run:
             return
         self.journal_path.unlink(missing_ok=True)
         fsync_dir(self.state_dir)
+
+    def require_root_for_mutation(self):
+        """SEC-015: one privileged code path for root and sudo.
+
+        Mutating operations require euid 0 on a real host. `sudo
+        php-manager ...` satisfies this (the build still runs as
+        SUDO_USER); a non-root invoker escalating per command does
+        not, because state/backup/staging ownership then differs
+        from the root path and privileged copies would read
+        build-user-mutable trees. That mode is disabled rather
+        than approximated. Dry-run and sandbox are exempt;
+        read-only commands stay available unprivileged.
+        """
+        if self.dry_run or self.sandbox or os.geteuid() == 0:
+            return
+        raise ManagerError(
+            "Mutating operations require root: run "
+            "'sudo php-manager ...' (whole-process elevation) or as "
+            "root. Per-command sudo mode is disabled for safety "
+            "(SEC-015); --dry-run and read-only commands work "
+            "unprivileged.", 3)
 
     # -- preflight ------------------------------------------------------
     def os_release(self):
@@ -1020,19 +1225,27 @@ class Manager:
                           check=False, capture=True)
         return result.stdout.strip() in ("running", "degraded")
 
-    def preflight_mutating(self, need_nginx=False):
+    def preflight_mutating(self, need_nginx=False, need_systemd=False):
+        self.require_root_for_mutation()
         self.check_ubuntu()
         self.check_no_panel()
         # SEC-010: an unfinished rollback transaction must be recovered
         # before any new mutation, never silently layered over.
-        if not self.dry_run and self.journal_path.exists() \
+        if not self.dry_run and (self.journal_path.exists()
+                                 or self.journal_path.is_symlink()) \
                 and not getattr(self, "_recovering", False):
             raise ManagerError(
                 "Unfinished rollback transaction found; run "
                 "'php-manager recover' before mutating anything", 3)
         if need_nginx and not self.nginx_present():
             raise ManagerError(self.t("err_nginx_missing"), 3)
-        if not self.systemd_running():
+        if not self.sandbox and not self.dry_run \
+                and not self.systemd_running():
+            if need_systemd or need_nginx:
+                raise ManagerError(
+                    "systemd is not running; runtime-affecting "
+                    "mutation is disabled rather than unverifiable "
+                    "(SEC-017)", 3)
             print(self.t("warn_no_systemd"))
 
     def nginx_present(self):
@@ -1072,7 +1285,7 @@ class Manager:
         except Exception as exc:  # network / schema: fail closed
             raise ManagerError(self.t("err_discovery", error=str(exc)), 5)
         queried = datetime.now(timezone.utc).isoformat()
-        if not self.dry_run:
+        if not self.dry_run and (self.sandbox or os.geteuid() == 0):
             try:
                 self.ensure_state_dirs()
                 if not cache.is_symlink():
@@ -1207,6 +1420,30 @@ class Manager:
             if line.startswith("Value:"):
                 return line.split(":", 1)[1].strip()
         return None
+
+    def alternatives_state(self):
+        """SEC-017: target + auto/manual mode + priority."""
+        if self.sandbox:
+            return {"target": self.alternatives_target(),
+                    "mode": "manual", "priority": 100}
+        result = self.run(["update-alternatives", "--query", "php"],
+                          check=False, capture=True)
+        target = mode = None
+        priority = None
+        current_alt = None
+        for line in result.stdout.splitlines():
+            if line.startswith("Status:"):
+                mode = line.split(":", 1)[1].strip()
+            elif line.startswith("Value:"):
+                target = line.split(":", 1)[1].strip()
+            elif line.startswith("Alternative:"):
+                current_alt = line.split(":", 1)[1].strip()
+            elif line.startswith("Priority:") and current_alt == target:
+                try:
+                    priority = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    priority = None
+        return {"target": target, "mode": mode, "priority": priority}
 
     def default_cli(self):
         target = self.alternatives_target()
@@ -1421,15 +1658,47 @@ class Manager:
                 "nginx": self.nginx_present()}
 
     def service_state(self, unit):
+        """SEC-017: exact systemd state, not lossy booleans.
+
+        Boolean fields are kept for older callers/manifests; the
+        exact fields (load/active/unit-file state) are what
+        rollback/recovery reconcile and verify against.
+        """
+        unknown = {"active": None, "enabled": None, "masked": False,
+                   "load_state": "unknown", "active_state": "unknown",
+                   "sub_state": "unknown", "unit_file_state": "unknown",
+                   "fragment_path": "", "need_daemon_reload": None}
         if self.sandbox or not self.systemd_running():
-            return {"active": None, "enabled": None, "masked": False}
-        active = self.run(["systemctl", "is-active", unit], check=False,
-                          capture=True).stdout.strip()
-        enabled = self.run(["systemctl", "is-enabled", unit], check=False,
-                           capture=True).stdout.strip()
-        return {"active": active == "active",
-                "enabled": enabled in ("enabled", "static"),
-                "masked": enabled == "masked"}
+            return unknown
+        result = self.run(
+            ["systemctl", "show", unit, "--no-pager",
+             "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
+             "-p", "UnitFileState", "-p", "FragmentPath",
+             "-p", "NeedDaemonReload"], check=False, capture=True)
+        if result.returncode != 0:
+            return unknown
+        props = {}
+        for line in result.stdout.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                props[key] = value.strip()
+        load = props.get("LoadState", "unknown")
+        active_state = props.get("ActiveState", "unknown")
+        unit_file = props.get("UnitFileState", "") or (
+            "not-found" if load == "not-found" else "unknown")
+        return {
+            "active": active_state == "active",
+            "enabled": unit_file in ("enabled", "static",
+                                     "enabled-runtime"),
+            "masked": unit_file == "masked",
+            "load_state": load,
+            "active_state": active_state,
+            "sub_state": props.get("SubState", "unknown"),
+            "unit_file_state": unit_file,
+            "fragment_path": props.get("FragmentPath", ""),
+            "need_daemon_reload": props.get(
+                "NeedDaemonReload", "").lower() == "yes",
+        }
 
     def service(self, action, unit):
         if action not in ("start", "stop", "restart", "reload", "enable",
@@ -1448,7 +1717,10 @@ class Manager:
         return self.run(["systemctl", action, unit], privileged=True,
                         check=False, capture=True)
 
-    def nginx_test_and_reload(self):
+    def nginx_test_and_reload(self, expected_active=None):
+        """SEC-017: test config, then reload only a running Nginx
+        and verify it is still active. An intentionally stopped
+        Nginx (expected_active=False) is tested, not started."""
         if self.dry_run:
             print("  [dry-run] nginx -t / reload")
             return
@@ -1460,12 +1732,34 @@ class Manager:
         if result.returncode != 0:
             raise ManagerError(self.t("err_nginx_test") + "\n"
                                + (result.stderr or "")[-1000:], 4)
-        result = self.run(["systemctl", "reload", "nginx"],
-                          privileged=True, check=False, capture=True)
-        if result.returncode != 0:
+        if not self.systemd_running():
             raise ManagerError(
-                "nginx reload failed: "
-                + (result.stderr or result.stdout or "")[-1000:])
+                "systemd is not running; cannot verify Nginx runtime "
+                "state (SEC-017)", 4)
+        state = self.service_state("nginx.service")
+        if expected_active is False:
+            if state["active"]:
+                raise ManagerError(
+                    "Nginx is active but desired state is inactive", 4)
+            return
+        if state["active"]:
+            result = self.run(["systemctl", "reload", "nginx"],
+                              privileged=True, check=False, capture=True)
+            if result.returncode != 0:
+                raise ManagerError(
+                    "nginx reload failed: "
+                    + (result.stderr or result.stdout or "")[-1000:])
+        elif expected_active:
+            result = self.service("start", "nginx.service")
+            if result.returncode != 0:
+                raise ManagerError("nginx start failed", 4)
+        else:
+            raise ManagerError(
+                "Nginx is not active; refusing to claim the new "
+                "config is serving (SEC-017)", 4)
+        if not self.service_state("nginx.service")["active"]:
+            raise ManagerError(
+                "Nginx is not active after reload/start (SEC-017)", 4)
 
 
 def strip_nginx_comments(text):
@@ -1634,23 +1928,9 @@ def _validate_backup(m, backup_id, allow_legacy=False):
                     or not is_within(path, root) or path.resolve(
                         strict=False) == root:
                 raise ManagerError(f"Backup path escapes root: {raw}", 4)
-            rel = "/" + str(path.resolve(strict=False).relative_to(root)) \
-                if m.sandbox else str(path)
-            allowed = ("/etc/nginx/", "/etc/php/", "/etc/supervisor/",
-                       "/etc/cron.d/", "/var/www/", "/opt/php-")
-            if not (rel.startswith(allowed)
-                    or rel in ("/etc/crontab", "/usr/local/bin/php",
-                               "/etc/nginx", "/etc/php",
-                               "/etc/systemd/system", "/etc/supervisor",
-                               "/etc/cron.d")
-                    or re.fullmatch(
-                        r"/etc/systemd/system/[A-Za-z0-9_.@-]+\.service",
-                        rel)):
+            if not restore_path_allowed(m, path):
                 raise ManagerError(
                     f"Backup path not in restore allowlist: {raw}", 4)
-            if rel in ("/etc/passwd", "/etc/shadow", "/etc/sudoers") \
-                    or "/.ssh/" in rel:
-                raise ManagerError(f"Backup path forbidden: {raw}", 4)
             # SEC-011: one entry per resource path, and the recorded
             # resource scope must match the actual path.
             if raw in seen_paths:
@@ -1757,6 +2037,19 @@ def _validate_backup(m, backup_id, allow_legacy=False):
             for field in ("active", "enabled", "masked"):
                 if field in entry and entry[field] not in (True, False, None):
                     raise ManagerError("Backup service state invalid", 4)
+            if entry.get("unit_file_state") not in (
+                    None, "enabled", "disabled", "masked", "static",
+                    "indirect", "generated", "alias", "enabled-runtime",
+                    "not-found", "unknown"):
+                raise ManagerError("Backup service unit_file_state "
+                                   "invalid", 4)
+            if entry.get("active_state") not in (
+                    None, "active", "inactive", "failed", "unknown"):
+                raise ManagerError("Backup service active_state invalid", 4)
+            if entry.get("load_state") not in (
+                    None, "loaded", "not-found", "masked", "error",
+                    "bad-setting", "unknown"):
+                raise ManagerError("Backup service load_state invalid", 4)
             if ("service", unit) in seen_kinds:
                 raise ManagerError(f"Duplicate backup service: {unit}", 4)
             seen_kinds.add(("service", unit))
@@ -1773,6 +2066,94 @@ def _validate_backup(m, backup_id, allow_legacy=False):
                         target.replace(str(m.root), "", 1)
                         if m.sandbox else target):
                     raise ManagerError("Backup alternatives target invalid", 4)
+            if entry.get("mode") not in (None, "auto", "manual"):
+                raise ManagerError("Backup alternatives mode invalid", 4)
+            if entry.get("priority") is not None and (
+                    not isinstance(entry["priority"], int)
+                    or not 0 <= entry["priority"] <= 100000):
+                raise ManagerError("Backup alternatives priority "
+                                   "invalid", 4)
+            prepared.append((entry, None, None))
+        elif kind == "supervisor":
+            program = entry.get("program")
+            if not isinstance(program, str) or not re.fullmatch(
+                    r"[A-Za-z0-9_.:-]+", program):
+                raise ManagerError("Backup supervisor program invalid", 4)
+            if entry.get("state") not in (
+                    "RUNNING", "STOPPED", "EXITED", "FATAL", "unknown"):
+                raise ManagerError("Backup supervisor state invalid", 4)
+            if ("supervisor", program) in seen_kinds:
+                raise ManagerError("Duplicate backup supervisor entry", 4)
+            seen_kinds.add(("supervisor", program))
+            prepared.append((entry, None, None))
+        elif kind == "apt_state":
+            if "apt_state" in seen_kinds:
+                raise ManagerError("Duplicate backup apt_state entry", 4)
+            seen_kinds.add("apt_state")
+            packages = entry.get("packages")
+            if not isinstance(packages, list) or len(packages) > 2000:
+                raise ManagerError("Backup apt_state invalid", 4)
+            seen_names = set()
+            for pkg in packages:
+                if not isinstance(pkg, dict) or set(pkg) != {
+                        "name", "arch", "version", "state", "mark",
+                        "hold", "conffiles"}:
+                    raise ManagerError("Backup apt_state package "
+                                       "invalid", 4)
+                if not PACKAGE_RE.fullmatch(str(pkg["name"])) \
+                        or pkg["name"] in seen_names:
+                    raise ManagerError("Backup apt_state name invalid/"
+                                       "duplicate", 4)
+                seen_names.add(pkg["name"])
+                if not re.fullmatch(r"[a-z0-9][a-z0-9-]*",
+                                    str(pkg["arch"])):
+                    raise ManagerError("Backup apt_state arch invalid", 4)
+                if pkg["state"] not in ("installed", "config-files",
+                                        "not-installed"):
+                    raise ManagerError("Backup apt_state state invalid", 4)
+                if pkg["state"] == "not-installed":
+                    if pkg["version"] is not None:
+                        raise ManagerError("Backup apt_state version "
+                                           "invalid", 4)
+                elif not isinstance(pkg["version"], str) \
+                        or not PACKAGE_VERSION_RE.fullmatch(pkg["version"]):
+                    raise ManagerError("Backup apt_state version "
+                                       "invalid", 4)
+                if pkg["mark"] not in ("manual", "auto") \
+                        or not isinstance(pkg["hold"], bool):
+                    raise ManagerError("Backup apt_state mark/hold "
+                                       "invalid", 4)
+                if not isinstance(pkg["conffiles"], dict) \
+                        or len(pkg["conffiles"]) > 1000:
+                    raise ManagerError("Backup apt_state conffiles "
+                                       "invalid", 4)
+                for cpath, digest in pkg["conffiles"].items():
+                    if not str(cpath).startswith("/") \
+                            or ".." in Path(str(cpath)).parts \
+                            or not re.fullmatch(r"[a-f0-9]{32}|newconffile",
+                                                str(digest)):
+                        raise ManagerError("Backup apt_state conffile "
+                                           "invalid", 4)
+            artifacts = entry.get("artifacts") or []
+            if not isinstance(artifacts, list) or len(artifacts) > 2000:
+                raise ManagerError("Backup apt artifacts invalid", 4)
+            for artifact in artifacts:
+                if not isinstance(artifact, dict) or set(artifact) != {
+                        "name", "file", "sha256"} \
+                        or artifact["name"] not in seen_names \
+                        or not re.fullmatch(r"apt/[A-Za-z0-9_.:%+-]+\.deb",
+                                            str(artifact["file"])) \
+                        or not SHA_RE.fullmatch(str(artifact["sha256"])):
+                    raise ManagerError("Backup apt artifact invalid", 4)
+                artifact_path = backup_dir / artifact["file"]
+                if artifact_path.is_symlink() \
+                        or not artifact_path.is_file() \
+                        or artifact_path.lstat().st_uid not in trusted_uids \
+                        or file_digest(artifact_path) \
+                        != artifact["sha256"].lower():
+                    raise ManagerError("Backup apt artifact checksum/"
+                                       "owner invalid", 4)
+                artifact["_path"] = str(artifact_path)
             prepared.append((entry, None, None))
         elif kind == "apt_removed":
             if "apt_removed" in seen_kinds:
@@ -1781,14 +2162,19 @@ def _validate_backup(m, backup_id, allow_legacy=False):
             packages = entry.get("packages")
             if not isinstance(packages, list) or len(packages) > 1000:
                 raise ManagerError("Backup apt packages invalid", 4)
+            seen_names = set()
             for pkg in packages:
                 if isinstance(pkg, dict):
                     name, version = pkg.get("name"), pkg.get("version")
                 else:  # legacy V1 manifests: names only, still validated
                     name, version = pkg, None
-                if not isinstance(name, str) or not PACKAGE_RE.fullmatch(name) \
-                        or not name.startswith("php"):
+                if not isinstance(name, str) \
+                        or not PACKAGE_RE.fullmatch(name) \
+                        or not (name.startswith("php")
+                                or name.startswith("libapache2-mod-php")) \
+                        or name in seen_names:
                     raise ManagerError(f"Backup apt package invalid: {name!r}", 4)
+                seen_names.add(name)
                 if version is not None and (not isinstance(version, str)
                         or not PACKAGE_VERSION_RE.fullmatch(version)):
                     raise ManagerError("Backup apt version invalid", 4)
@@ -1798,14 +2184,689 @@ def _validate_backup(m, backup_id, allow_legacy=False):
     return backup_dir, manifest, prepared
 
 
+# -- SEC-017/018: exact runtime + APT state reconcile -------------------
+
+def supervisor_state(m, program):
+    if m.sandbox or m.dry_run:
+        return "unknown"
+    result = m.run(["supervisorctl", "status", program],
+                   check=False, capture=True)
+    match = re.search(r"\b(RUNNING|STOPPED|STARTING|STOPPING|BACKOFF|"
+                      r"EXITED|FATAL|UNKNOWN)\b", result.stdout or "")
+    return match.group(1) if match else "unknown"
+
+
+def _service_desired(entry):
+    """Normalize legacy boolean and exact service entries."""
+    unit_file = entry.get("unit_file_state")
+    if unit_file is None:
+        if entry.get("masked"):
+            unit_file = "masked"
+        elif entry.get("enabled") is True:
+            unit_file = "enabled"
+        elif entry.get("enabled") is False:
+            unit_file = "disabled"
+        else:
+            unit_file = "unknown"
+    active_state = entry.get("active_state")
+    if active_state is None:
+        if entry.get("active") is True:
+            active_state = "active"
+        elif entry.get("active") is False:
+            active_state = "inactive"
+        else:
+            active_state = "unknown"
+    return unit_file, active_state
+
+
+def verify_service_state(m, entry):
+    """Failures list; empty means runtime matches desired exactly."""
+    if m.sandbox or m.dry_run:
+        return []
+    unit = entry["unit"]
+    if not m.systemd_running():
+        return [f"systemd not running; cannot verify {unit}"]
+    want_file, want_active = _service_desired(entry)
+    if want_file == "unknown" or want_active == "unknown":
+        return [f"{unit}: desired runtime state unknown; refusing "
+                "to claim recovery (SEC-017)"]
+    state = m.service_state(unit)
+    failures = []
+    if want_file == "not-found":
+        if state["load_state"] != "not-found":
+            failures.append(
+                f"{unit} load_state={state['load_state']}, want not-found")
+    elif state["unit_file_state"] != want_file:
+        failures.append(
+            f"{unit} unit_file_state={state['unit_file_state']}, "
+            f"want {want_file}")
+    if want_active == "active" and not state["active"]:
+        failures.append(
+            f"{unit} active_state={state['active_state']}, want active")
+    if want_active in ("inactive", "failed") and state["active"]:
+        failures.append(f"{unit} is active, want {want_active}")
+    if state.get("need_daemon_reload"):
+        failures.append(f"{unit} still needs daemon-reload")
+    return failures
+
+
+def reconcile_service(m, entry, restart_if_active=False):
+    """Drive one unit to its desired exact state; return failures."""
+    if m.sandbox or m.dry_run:
+        return []
+    unit = entry["unit"]
+    if not m.systemd_running():
+        return [f"systemd not running; cannot restore {unit}"]
+    want_file, want_active = _service_desired(entry)
+    if want_file == "unknown" or want_active == "unknown":
+        return [f"{unit}: desired runtime state unknown (SEC-017)"]
+    failures = []
+
+    def act(action):
+        result = m.service(action, unit)
+        if result.returncode != 0:
+            failures.append(f"systemctl {action} {unit} failed")
+        return result.returncode == 0
+
+    state = m.service_state(unit)
+    if want_file == "masked":
+        if state["active"]:
+            act("stop")
+        if m.service_state(unit)["unit_file_state"] != "masked":
+            act("mask")
+    elif want_file == "not-found":
+        if state["active"]:
+            act("stop")
+        # Unit file was restored away; daemon-reload in the caller
+        # unloads it. Verify below.
+    else:
+        if state["unit_file_state"] == "masked":
+            act("unmask")
+            state = m.service_state(unit)
+        if want_file == "enabled" \
+                and state["unit_file_state"] != "enabled":
+            act("enable")
+        elif want_file == "enabled-runtime" \
+                and state["unit_file_state"] != "enabled-runtime":
+            result = m.run(["systemctl", "enable", "--runtime", unit],
+                           privileged=True, check=False, capture=True)
+            if result.returncode != 0:
+                failures.append(f"systemctl enable --runtime {unit} failed")
+        elif want_file == "disabled" \
+                and state["unit_file_state"] not in ("disabled",):
+            act("disable")
+        # static/indirect/generated/alias: enablement is inherent;
+        # verify-only, a mismatch is a real failure below.
+        state = m.service_state(unit)
+        if want_active == "active":
+            if state["active"] and restart_if_active:
+                act("restart")
+            elif not state["active"]:
+                act("start")
+        elif state["active"]:
+            act("stop")
+    failures.extend(verify_service_state(m, entry))
+    return failures
+
+
+def fpm_pool_sockets(m, unit):
+    """Pool sockets for an FPM unit from its on-disk pool configs."""
+    pools = []
+    match = re.fullmatch(r"php-src-(\d+\.\d+\.\d+)-fpm\.service", unit)
+    if match:
+        pool_dir = m.prefix(match.group(1)) / "etc" / "pool.d"
+    else:
+        match = re.fullmatch(r"php(\d+\.\d+)-fpm\.service", unit)
+        if not match:
+            return pools
+        pool_dir = m.p(f"/etc/php/{match.group(1)}/fpm/pool.d")
+    if not pool_dir.is_dir():
+        return pools
+    for conf in sorted(pool_dir.glob("*.conf")):
+        text = conf.read_text(encoding="utf-8", errors="replace")
+        listen = re.search(r"^listen\s*=\s*(\S+)", text, re.M)
+        if not listen or not listen.group(1).startswith("/"):
+            continue
+        owner = re.search(r"^listen\.owner\s*=\s*(\S+)", text, re.M)
+        group = re.search(r"^listen\.group\s*=\s*(\S+)", text, re.M)
+        mode = re.search(r"^listen\.mode\s*=\s*([0-7]+)", text, re.M)
+        # php-fpm defaults listen.owner/group to the pool user/group
+        # (themselves defaulting to the compiled www-data), not
+        # unconditionally to www-data.
+        pool_user = re.search(r"^user\s*=\s*(\S+)", text, re.M)
+        pool_group = re.search(r"^group\s*=\s*(\S+)", text, re.M)
+        pools.append({"socket": listen.group(1),
+                      "owner": owner.group(1) if owner else (
+                          pool_user.group(1) if pool_user
+                          else "www-data"),
+                      "group": group.group(1) if group else (
+                          pool_group.group(1) if pool_group
+                          else "www-data"),
+                      "mode": int(mode.group(1), 8) if mode else 0o660,
+                      "conf": str(conf)})
+    return pools
+
+
+def verify_fpm_sockets(m, unit, wait_seconds=5):
+    """Active FPM must actually listen on every pool socket with
+    the configured owner/group/mode (SEC-017)."""
+    if m.sandbox or m.dry_run:
+        return []
+    failures = []
+    for pool in fpm_pool_sockets(m, unit):
+        socket = Path(pool["socket"])
+        deadline = time.time() + wait_seconds
+        while time.time() < deadline and not socket.exists():
+            time.sleep(0.1)
+        if not socket.exists():
+            failures.append(f"FPM socket missing: {socket} ({unit})")
+            continue
+        info = socket.lstat()
+        if not stat.S_ISSOCK(info.st_mode):
+            failures.append(f"FPM socket is not a socket: {socket}")
+            continue
+        try:
+            import grp
+            import pwd
+            owner = pwd.getpwuid(info.st_uid).pw_name
+            group = grp.getgrgid(info.st_gid).gr_name
+        except (KeyError, ImportError):
+            owner = group = "?"
+        if owner != pool["owner"] or group != pool["group"]:
+            failures.append(
+                f"FPM socket {socket} owner {owner}:{group}, "
+                f"want {pool['owner']}:{pool['group']}")
+        if stat.S_IMODE(info.st_mode) != pool["mode"]:
+            failures.append(
+                f"FPM socket {socket} mode "
+                f"{oct(stat.S_IMODE(info.st_mode))}, "
+                f"want {oct(pool['mode'])}")
+    return failures
+
+
+def _apt_env():
+    env = _build_env("/tmp")
+    env["LC_ALL"] = "C"
+    return env
+
+
+def apt_state_snapshot(m, names):
+    """SEC-018: exact package state for a scope: version, arch,
+    dpkg status, manual/auto mark, hold, conffile hashes.
+
+    Fail-closed: any query error aborts instead of guessing.
+    """
+    names = sorted(set(names))
+    for name in names:
+        if not PACKAGE_RE.fullmatch(name):
+            raise ManagerError(f"Invalid package name: {name!r}", 2)
+    if m.sandbox:
+        return [{"name": name, "arch": "amd64", "version": None,
+                 "state": "not-installed", "mark": "auto",
+                 "hold": False, "conffiles": {}} for name in names]
+    native = m.capture(["dpkg", "--print-architecture"]).strip() \
+        or "amd64"
+    manual = set(m.capture(["apt-mark", "showmanual"]).split())
+    holds = set(m.capture(["apt-mark", "showhold"]).split())
+    result = m.run(
+        ["dpkg-query", "-W",
+         "-f=${Package} ${Version} ${Architecture} ${Status}\n"]
+        + names, check=False, capture=True, env=_apt_env())
+    found = {}
+    for line in (result.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        name, version, arch = parts[0], parts[1], parts[2]
+        status = parts[5]
+        state = {"installed": "installed",
+                 "config-files": "config-files"}.get(
+                     status, "not-installed")
+        found[name] = {"name": name, "arch": arch or native,
+                       "version": version if state != "not-installed"
+                       else None,
+                       "state": state,
+                       "mark": "manual" if name in manual else "auto",
+                       "hold": name in holds, "conffiles": {}}
+    packages = []
+    for name in names:
+        pkg = found.get(name) or {
+            "name": name, "arch": native, "version": None,
+            "state": "not-installed",
+            "mark": "manual" if name in manual else "auto",
+            "hold": name in holds, "conffiles": {}}
+        if pkg["state"] != "not-installed":
+            conf = m.run(["dpkg-query", "-W", "-f=${Conffiles}\n", name],
+                         check=False, capture=True, env=_apt_env())
+            for line in (conf.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].startswith("/"):
+                    pkg["conffiles"][parts[0]] = parts[1]
+        packages.append(pkg)
+    return packages
+
+
+def _apt_simulate(m, args):
+    """Parse an apt simulation; return (inst, remv, conf) name sets
+    with versions. Fail-closed on simulation error."""
+    result = m.run(["apt-get", "-s", "--no-install-recommends"] + args,
+                   check=False, capture=True, env=_apt_env())
+    if result.returncode != 0:
+        raise ManagerError(
+            "APT simulation failed; refusing: "
+            + (result.stderr or result.stdout or "")[-500:], 3)
+    inst, remv, conf = {}, set(), set()
+    for line in (result.stdout or "").splitlines():
+        match = re.match(r"Inst (\S+)(?: \[([^\]]+)\])? \(([^ )]+)", line)
+        if match:
+            inst[match.group(1)] = match.group(3)
+            continue
+        match = re.match(r"(?:Remv|Purg) (\S+)", line)
+        if match:
+            remv.add(match.group(1))
+            continue
+        match = re.match(r"Conf (\S+)", line)
+        if match:
+            conf.add(match.group(1))
+    return inst, remv, conf
+
+
+def _apt_run(m, args):
+    return m.run(["apt-get", "-y", "--no-install-recommends",
+                  "-o", "Dpkg::Options::=--force-confold"] + args,
+                 privileged=True, check=False, capture=True,
+                 env=_apt_env())
+
+
+def reconcile_apt_state(m, desired, artifacts=None):
+    """SEC-018: drive a package scope to the exact desired state.
+
+    Simulation first: changes outside the recorded scope, or
+    removal/upgrade of packages the scope does not own, refuse
+    before mutation. Post-state is verified package by package
+    (version/arch/status/mark/hold/conffiles); any mismatch is a
+    failure, never a warning.
+    """
+    if m.sandbox or m.dry_run:
+        return []
+    failures = []
+    audit = m.run(["dpkg", "--audit"], check=False, capture=True,
+                  env=_apt_env())
+    if (audit.stdout or "").strip():
+        # Pending dpkg state: only configure scope packages.
+        scope = {pkg["name"] for pkg in desired}
+        pending = set(re.findall(r"^ ([a-z0-9][a-z0-9+.-]*)",
+                                 audit.stdout, re.M))
+        outside = pending - scope
+        if outside:
+            return ["dpkg has pending state outside transaction "
+                    f"scope: {', '.join(sorted(outside))}"]
+        for name in sorted(pending):
+            result = m.run(["dpkg", "--configure", name],
+                           privileged=True, check=False, capture=True,
+                           env=_apt_env())
+            if result.returncode != 0:
+                failures.append(f"dpkg --configure {name} failed")
+        if failures:
+            return failures
+    current = {pkg["name"]: pkg for pkg in apt_state_snapshot(
+        m, [pkg["name"] for pkg in desired])}
+    scope = {pkg["name"] for pkg in desired}
+    # Unhold scope packages that need to change; rehold at the end.
+    for pkg in desired:
+        cur = current[pkg["name"]]
+        if cur["hold"] and (cur["state"] != pkg["state"]
+                            or cur["version"] != pkg["version"]):
+            m.run(["apt-mark", "unhold", pkg["name"]], privileged=True,
+                  check=False, capture=True, env=_apt_env())
+    install_pins = []
+    remove_names = []
+    purge_names = []
+    for pkg in desired:
+        cur = current[pkg["name"]]
+        if pkg["state"] == "installed":
+            if cur["state"] != "installed" \
+                    or cur["version"] != pkg["version"] \
+                    or cur["arch"] != pkg["arch"]:
+                install_pins.append(pkg)
+        elif pkg["state"] == "config-files":
+            if cur["state"] == "installed":
+                remove_names.append(pkg["name"])
+            elif cur["state"] == "not-installed":
+                # Install exact version first, then remove, so the
+                # config-files state (and conffiles) really exist.
+                install_pins.append(pkg)
+                remove_names.append(pkg["name"])
+        elif cur["state"] == "installed":
+            remove_names.append(pkg["name"])
+            purge_names.append(pkg["name"])
+        elif cur["state"] == "config-files":
+            purge_names.append(pkg["name"])
+    artifact_files = {}
+    for artifact in artifacts or []:
+        artifact_files[artifact["name"]] = artifact
+    if install_pins:
+        pins = []
+        for pkg in install_pins:
+            artifact = artifact_files.get(pkg["name"])
+            if artifact and artifact.get("_path"):
+                pins.append(artifact["_path"])
+            else:
+                pins.append(f"{pkg['name']}:{pkg['arch']}"
+                            f"={pkg['version']}")
+        inst, remv, _conf = _apt_simulate(m, ["install"] + pins)
+        outside_remv = remv - scope
+        if outside_remv:
+            return ["APT install would remove packages outside "
+                    f"scope: {', '.join(sorted(outside_remv))}"]
+        changed_existing = {
+            name for name, version in inst.items()
+            if name not in scope
+            and apt_state_snapshot(m, [name])[0]["state"] == "installed"}
+        if changed_existing:
+            return ["APT install would change installed packages "
+                    "outside scope: "
+                    + ", ".join(sorted(changed_existing))]
+        # New dependencies pulled in are recorded by the caller in
+        # the pre-transaction scope; here they must already be in
+        # scope or be brand-new installs the caller accounted for.
+        result = _apt_run(m, ["install", "--allow-downgrades", "--"]
+                          + pins)
+        if result.returncode != 0:
+            failures.append("apt install failed: "
+                            + (result.stderr or "")[-500:])
+    if remove_names and not failures:
+        inst, remv, _conf = _apt_simulate(m, ["remove"] + remove_names)
+        if inst or remv - scope:
+            return ["APT remove simulation escapes scope: "
+                    + ", ".join(sorted((remv - scope) | set(inst)))]
+        result = _apt_run(m, ["remove", "--"] + remove_names)
+        if result.returncode != 0:
+            failures.append("apt remove failed: "
+                            + (result.stderr or "")[-500:])
+    if purge_names and not failures:
+        # Only packages whose desired state is exactly absent are
+        # purged, and only inside the recorded scope: this undoes
+        # a transaction install, it is not a general purge.
+        result = _apt_run(m, ["purge", "--"] + purge_names)
+        if result.returncode != 0:
+            failures.append("apt purge (exact-absent restore) failed: "
+                            + (result.stderr or "")[-500:])
+    if failures:
+        return failures
+    # Marks and holds, exact.
+    for pkg in desired:
+        action = "manual" if pkg["mark"] == "manual" else "auto"
+        m.run(["apt-mark", action, pkg["name"]], privileged=True,
+              check=False, capture=True, env=_apt_env())
+        m.run(["apt-mark", "hold" if pkg["hold"] else "unhold",
+               pkg["name"]], privileged=True, check=False,
+              capture=True, env=_apt_env())
+    after = {pkg["name"]: pkg for pkg in apt_state_snapshot(
+        m, [pkg["name"] for pkg in desired])}
+    for pkg in desired:
+        got = after[pkg["name"]]
+        for field in ("state", "version", "arch", "mark", "hold"):
+            if got[field] != pkg[field]:
+                failures.append(
+                    f"package {pkg['name']} {field}={got[field]!r}, "
+                    f"want {pkg[field]!r}")
+        if pkg["state"] != "not-installed" and pkg.get("conffiles"):
+            for path, digest in pkg["conffiles"].items():
+                if got["conffiles"].get(path) != digest:
+                    failures.append(
+                        f"conffile {path} of {pkg['name']} changed")
+    audit = m.run(["dpkg", "--audit"], check=False, capture=True,
+                  env=_apt_env())
+    if (audit.stdout or "").strip():
+        failures.append("dpkg --audit not clean after APT reconcile: "
+                        + audit.stdout.strip()[:300])
+    return failures
+
+
+def _derived_runtime_units(m, prepared):
+    units = set()
+    nginx = False
+    supervisor = set()
+    systemd_touched = False
+    for entry, path, copy in prepared:
+        if entry.get("kind") == "service":
+            units.add(entry["unit"])
+        elif entry.get("kind") == "supervisor":
+            supervisor.add(entry["program"])
+        elif entry.get("kind") == "path" and path is not None:
+            rel = _rel_path(m, path)
+            if rel == "/etc/nginx" or rel.startswith("/etc/nginx/"):
+                nginx = True
+                units.add("nginx.service")
+            match = re.match(r"/opt/php-(\d+\.\d+\.\d+)(?:/|$)", rel)
+            if match:
+                units.add(f"php-src-{match.group(1)}-fpm.service")
+            match = re.match(r"/etc/php/(\d+\.\d+)(?:/|$)", rel)
+            if match:
+                units.add(f"php{match.group(1)}-fpm.service")
+            match = re.fullmatch(
+                r"/etc/systemd/system/([A-Za-z0-9_.@-]+\.service)", rel)
+            if match:
+                units.add(match.group(1))
+                systemd_touched = True
+            elif rel == "/etc/systemd/system" \
+                    or rel.startswith("/etc/systemd/system/"):
+                systemd_touched = True
+            if rel == "/etc/supervisor" \
+                    or rel.startswith("/etc/supervisor/"):
+                # Programs named in the restored config itself.
+                texts = []
+                if copy is not None and Path(copy).is_file():
+                    texts.append(Path(copy).read_text(
+                        encoding="utf-8", errors="replace"))
+                elif copy is not None and Path(copy).is_dir():
+                    for conf in sorted(Path(copy).rglob("*.conf")):
+                        texts.append(conf.read_text(
+                            encoding="utf-8", errors="replace"))
+                for text in texts:
+                    supervisor.update(re.findall(
+                        r"^\[program:([^\]]+)\]", text, re.M))
+    return units, nginx, supervisor, systemd_touched
+
+
+def _apt_scope_for_target(m, prepared):
+    """Package scope a rollback may change, incl. simulated new
+    dependencies, so the pre-rollback snapshot covers recovery."""
+    scope = set()
+    pins = []
+    for entry, _path, _copy in prepared:
+        if entry.get("kind") == "apt_state":
+            scope.update(pkg["name"] for pkg in entry["packages"])
+            pins.extend(f"{pkg['name']}:{pkg['arch']}={pkg['version']}"
+                        for pkg in entry["packages"]
+                        if pkg["state"] in ("installed", "config-files"))
+        elif entry.get("kind") == "apt_removed":
+            for pkg in entry.get("packages") or []:
+                name = pkg["name"] if isinstance(pkg, dict) else pkg
+                scope.add(name)
+                version = pkg.get("version") if isinstance(pkg, dict) \
+                    else None
+                pins.append(f"{name}={version}" if version else name)
+    if pins and not m.sandbox:
+        inst, remv, _conf = _apt_simulate(m, ["install"] + pins)
+        outside_remv = remv - scope
+        if outside_remv:
+            raise ManagerError(
+                "Rollback APT install would remove packages outside "
+                f"scope: {', '.join(sorted(outside_remv))}; refusing "
+                "before mutation", 3)
+        scope.update(inst)
+    return sorted(scope)
+
+
+def _snapshot_pre_rollback(m, prepared):
+    pre = Backup(m, "pre-rollback")
+    units, nginx, supervisor, _systemd = _derived_runtime_units(m, prepared)
+    for entry, path, _copy in prepared:
+        if entry.get("kind") == "path":
+            pre.snapshot(path)
+        elif entry.get("kind") == "alternatives":
+            pre.snapshot_alternatives()
+    for unit in sorted(units):
+        pre.snapshot_service(unit)
+    for program in sorted(supervisor):
+        pre.snapshot_supervisor(program)
+    scope = _apt_scope_for_target(m, prepared)
+    if scope:
+        pre.snapshot_apt_state(scope)
+    return pre.save()
+
+
+def _transaction_candidates(prepared, tx):
+    suffix = tx[:12]
+    candidates = []
+    for entry, path, _copy in prepared:
+        if entry.get("kind") != "path" or path is None:
+            continue
+        candidates.append(path.parent / f".{path.name}.restore-{suffix}")
+        candidates.append(
+            path.parent / f".{path.name}.pre-rollback-{suffix}")
+    return candidates
+
+
+def _remove_transaction_artifact(m, candidate):
+    """SEC-016: delete only an exact transaction artifact name,
+    never through a symlinked parent on a real host."""
+    if not (candidate.exists() or candidate.is_symlink()):
+        return
+    if not re.fullmatch(r"\..+\.(?:restore|pre-rollback)-[a-f0-9]{12}",
+                        candidate.name):
+        raise ManagerError(
+            f"Refusing to delete non-transaction path: {candidate}", 4)
+    if not m.sandbox:
+        parent = candidate.parent
+        while str(parent) != "/" and parent != parent.parent:
+            if parent.is_symlink():
+                raise ManagerError(
+                    f"Transaction artifact parent is a symlink: "
+                    f"{parent}", 4)
+            parent = parent.parent
+    m.remove_system_path(candidate)
+
+
+def _cleanup_transaction_artifacts(m, prepared, txs):
+    failures = []
+    for tx in txs:
+        if not tx:
+            continue
+        for candidate in _transaction_candidates(prepared, tx):
+            try:
+                _remove_transaction_artifact(m, candidate)
+            except Exception as exc:
+                failures.append(f"cleanup {candidate}: {exc}")
+    return failures
+
+
+def verify_apt_desired(m, prepared):
+    failures = []
+    for entry, _path, _copy in prepared:
+        if entry.get("kind") == "apt_state" and not m.sandbox:
+            after = {pkg["name"]: pkg for pkg in apt_state_snapshot(
+                m, [pkg["name"] for pkg in entry["packages"]])}
+            for pkg in entry["packages"]:
+                got = after[pkg["name"]]
+                for field in ("state", "version", "arch", "mark",
+                              "hold"):
+                    if got[field] != pkg[field]:
+                        failures.append(
+                            f"package {pkg['name']} {field}="
+                            f"{got[field]!r}, want {pkg[field]!r}")
+        elif entry.get("kind") == "apt_removed" and not m.sandbox:
+            names = [pkg["name"] if isinstance(pkg, dict) else pkg
+                     for pkg in entry.get("packages") or []]
+            after = {pkg["name"]: pkg
+                     for pkg in apt_state_snapshot(m, names)}
+            for pkg in entry.get("packages") or []:
+                name = pkg["name"] if isinstance(pkg, dict) else pkg
+                version = pkg.get("version") \
+                    if isinstance(pkg, dict) else None
+                got = after[name]
+                if got["state"] != "installed" or (
+                        version and got["version"] != version):
+                    failures.append(
+                        f"package {name} state={got['state']} "
+                        f"version={got['version']}, want installed "
+                        f"{version}")
+    return failures
+
+
+def _verify_restored_runtime(m, prepared, pre_prepared=None):
+    """SEC-017: verify (not mutate) runtime matches desired state."""
+    if m.sandbox or m.dry_run:
+        return []
+    failures = []
+    units, nginx, supervisor, _systemd = _derived_runtime_units(
+        m, prepared)
+    desired = {entry["unit"]: entry for entry, _p, _c in prepared
+               if entry.get("kind") == "service"}
+    if pre_prepared:
+        for entry, _p, _c in pre_prepared:
+            if entry.get("kind") == "service":
+                desired.setdefault(entry["unit"], entry)
+    if units and not m.systemd_running():
+        return ["systemd not running; runtime state unverifiable"]
+    for unit in sorted(units):
+        entry = desired.get(unit)
+        if entry is None:
+            failures.append(f"{unit}: no desired runtime state recorded")
+            continue
+        failures.extend(verify_service_state(m, entry))
+        _file, active = _service_desired(entry)
+        if active == "active" and unit.endswith("-fpm.service"):
+            failures.extend(verify_fpm_sockets(m, unit))
+    if nginx:
+        entry = desired.get("nginx.service")
+        if entry is not None:
+            _file, active = _service_desired(entry)
+            try:
+                m.nginx_test_and_reload(
+                    expected_active=(active == "active"))
+            except Exception as exc:
+                failures.append(f"nginx: {exc}")
+    for entry, _p, _c in prepared:
+        if entry.get("kind") == "supervisor" \
+                and entry.get("state") in ("RUNNING", "STOPPED"):
+            got = supervisor_state(m, entry["program"])
+            if got != entry["state"]:
+                failures.append(
+                    f"supervisor {entry['program']} state={got}, "
+                    f"want {entry['state']}")
+        if entry.get("kind") == "alternatives":
+            got = m.alternatives_state()
+            if got["target"] != entry.get("target"):
+                failures.append(
+                    f"alternatives target={got['target']}, "
+                    f"want {entry.get('target')}")
+            if entry.get("mode") and got["mode"] != entry["mode"]:
+                failures.append(
+                    f"alternatives mode={got['mode']}, "
+                    f"want {entry['mode']}")
+    failures.extend(verify_apt_desired(m, prepared))
+    return failures
+
+
 def restore_backup(m, backup_id, allow_legacy=False, _inject_failure=None,
-                   _is_recovery=False):
-    """SEC-001/003/007/008/009/010/011/013: validate everything first,
-    snapshot the pre-rollback state, journal the transaction (kill
-    recovery), stage beside destinations, swap atomically, restore
-    full metadata, verify services/nginx/apt, and on any failure after
-    swaps began automatically recover the pre-rollback state. Never
-    report success when a step failed."""
+                   _is_recovery=False, _transaction_id=None,
+                   _journal=None):
+    """SEC-001/003/007/009/010/011/013/016/017/018.
+
+    Validate everything first, snapshot the exact pre-rollback
+    state (files, metadata, service/Nginx/FPM/Supervisor runtime,
+    alternatives, APT package scope), journal the transaction
+    with HMAC, stage beside destinations, reconcile APT, swap
+    atomically, reconcile and verify runtime, and only then mark
+    the journal committed and clean up. Any failure after mutation
+    began automatically recovers the pre-rollback state; if
+    recovery or its runtime verification fails, the journal and
+    transaction artifacts are kept and success is never reported.
+    """
+    m.require_root_for_mutation()
     _backup_dir, manifest, prepared = _validate_backup(
         m, backup_id, allow_legacy=allow_legacy)
     if m.dry_run:
@@ -1814,7 +2875,13 @@ def restore_backup(m, backup_id, allow_legacy=False, _inject_failure=None,
                   f"{path or entry.get('unit') or ''}")
         print(m.t("dry_run"))
         return backup_id
-    # SEC-013: staging + pre-rollback backup aggregated per device.
+    units, nginx_touched, supervisor_programs, systemd_touched = \
+        _derived_runtime_units(m, prepared)
+    if (units or nginx_touched) and not m.sandbox \
+            and not m.systemd_running():
+        raise ManagerError(
+            "systemd is not running; refusing a runtime-affecting "
+            "rollback that cannot be verified (SEC-017)", 3)
     space_items = []
     for entry, path, copy in prepared:
         if copy is not None:
@@ -1823,45 +2890,37 @@ def restore_backup(m, backup_id, allow_legacy=False, _inject_failure=None,
             space_items.append((m.backup_root, tree_size(copy),
                                 f"pre-rollback backup of {path}"))
     require_space_many(space_items)
-    # SEC-010: snapshot current state before touching anything, so a
-    # failed rollback can itself be rolled back.
     pre_id = None
+    pre_prepared = None
     if not _is_recovery:
-        pre = Backup(m, "pre-rollback")
-        for entry, path, _copy in prepared:
-            if entry.get("kind") == "path":
-                pre.snapshot(path)
-            elif entry.get("kind") == "service":
-                pre.snapshot_service(entry["unit"])
-            elif entry.get("kind") == "alternatives":
-                pre.snapshot_alternatives()
-        pre_id = pre.save()
-    tx = uuid.uuid4().hex[:12]
-    journal = {"backup_id": backup_id, "pre_rollback_id": pre_id,
-               "host_id": host_identity(m), "phase": "prepared",
-               "pid": os.getpid(), "records": []}
+        pre_id = _snapshot_pre_rollback(m, prepared)
+        _d, _mf, pre_prepared = _validate_backup(m, pre_id)
+    tx = _transaction_id or uuid.uuid4().hex
+    suffix = tx[:12]
+    journal = _journal
     if not _is_recovery:
-        m.write_journal(journal)
-    touched_nginx = touched_unit = False
+        journal = {
+            "schema": 1, "kind": "rollback-journal",
+            "transaction_id": tx, "recovery_transaction_id": None,
+            "backup_id": backup_id, "pre_rollback_id": pre_id,
+            "transaction_kind": "rollback",
+            "host_id": host_identity(m), "phase": "prepared",
+            "pid": os.getpid(),
+            "created_at": datetime.now(timezone.utc).isoformat()}
+        journal = m.write_journal(journal)
     staged = []   # [path, stage_or_None, trash_or_None, entry]
     failures = []
-    swapped = False
+    mutated = False
     try:
-        # Phase 1: stage all content beside its destination with full
-        # metadata. Nothing current is removed yet.
+        # Phase 1: stage all content beside its destination.
         for entry, path, copy in reversed(prepared):
             if entry.get("kind") != "path":
                 continue
-            if "/nginx/" in str(path):
-                touched_nginx = True
-            if path.suffix == ".service":
-                touched_unit = True
             stage = None
             if entry["type"] in ("file", "dir"):
                 path.parent.mkdir(parents=True, exist_ok=True)
-                stage = path.parent / f".{path.name}.restore-{tx}"
-                if stage.exists() or stage.is_symlink():
-                    m.remove_system_path(stage)
+                stage = path.parent / f".{path.name}.restore-{suffix}"
+                _remove_transaction_artifact(m, stage)
                 if entry["type"] == "dir":
                     shutil.copytree(copy, stage, symlinks=True)
                     if tree_digest(stage) != entry["sha256"]:
@@ -1883,23 +2942,62 @@ def restore_backup(m, backup_id, allow_legacy=False, _inject_failure=None,
                             os.chown(stage, entry["uid"], entry["gid"])
             elif entry["type"] == "symlink":
                 path.parent.mkdir(parents=True, exist_ok=True)
-                stage = path.parent / f".{path.name}.restore-{tx}"
-                if stage.exists() or stage.is_symlink():
-                    m.remove_system_path(stage)
+                stage = path.parent / f".{path.name}.restore-{suffix}"
+                _remove_transaction_artifact(m, stage)
                 stage.symlink_to(entry["target"])
                 if manifest.get("schema") == 3:
                     apply_metadata(stage, entry, m)
             staged.append([path, stage, None, entry])
-        journal["phase"] = "staged"
-        journal["records"] = [
-            {"path": str(p), "stage": str(s) if s else None,
-             "trash": None} for p, s, _t, _e in staged]
         if not _is_recovery:
-            m.write_journal(journal)
+            journal["phase"] = "staged"
+            journal = m.write_journal(journal)
         if _inject_failure == "after_stage":
             raise ManagerError("Injected failure after staging", 4)
-        # Phase 2: atomic swaps; replaced data moves to trash, kept
-        # until every later phase verifies.
+        # Phase 2: APT reconcile before config swap, so maintainer
+        # scripts cannot overwrite restored config (SEC-018).
+        apt_entries = [entry for entry, _p, _c in prepared
+                       if entry.get("kind") in ("apt_state",
+                                                "apt_removed")]
+        if apt_entries and not m.sandbox:
+            if not _is_recovery:
+                journal["phase"] = "apt-pending"
+                journal = m.write_journal(journal)
+            mutated = True
+            for entry in apt_entries:
+                if entry["kind"] == "apt_state":
+                    failures.extend(reconcile_apt_state(
+                        m, entry["packages"],
+                        artifacts=entry.get("artifacts")))
+                else:
+                    desired = []
+                    current = {pkg["name"]: pkg for pkg in
+                               apt_state_snapshot(m, [
+                                   pkg["name"] if isinstance(pkg, dict)
+                                   else pkg
+                                   for pkg in entry.get("packages")
+                                   or []])}
+                    for pkg in entry.get("packages") or []:
+                        name = pkg["name"] if isinstance(pkg, dict) \
+                            else pkg
+                        version = pkg.get("version") \
+                            if isinstance(pkg, dict) else None
+                        cur = current[name]
+                        desired.append({
+                            "name": name, "arch": cur["arch"],
+                            "version": version or cur["version"],
+                            "state": "installed",
+                            "mark": cur["mark"], "hold": cur["hold"],
+                            "conffiles": {}})
+                    failures.extend(reconcile_apt_state(m, desired))
+            if _inject_failure == "during_apt":
+                failures.append("Injected failure during APT phase")
+            if failures:
+                raise ManagerError(
+                    "Rollback APT phase failed: "
+                    + "; ".join(failures), 4)
+        # Phase 3: atomic swaps; replaced data kept as trash until
+        # runtime verification passes.
+        mutated = True
         for record in staged:
             path, stage, _trash, entry = record
             if entry["type"] == "missing" and not (
@@ -1908,174 +3006,308 @@ def restore_backup(m, backup_id, allow_legacy=False, _inject_failure=None,
                          "/etc/nginx/", "/usr/local/bin/php"))
                     or path.suffix in (".ini", ".conf", ".service")):
                 continue
-            trash = None
+            trash = path.parent / f".{path.name}.pre-rollback-{suffix}"
+            record[2] = trash
             if path.exists() or path.is_symlink():
-                trash = path.parent / f".{path.name}.pre-rollback-{tx}"
-                if trash.exists() or trash.is_symlink():
-                    m.remove_system_path(trash)
+                _remove_transaction_artifact(m, trash)
                 os.rename(path, trash)
                 fsync_dir(path.parent)
-            record[2] = trash
-            swapped = True
             if stage is not None:
                 os.rename(stage, path)
                 fsync_dir(path.parent)
                 record[1] = None
-        journal["phase"] = "swapped"
-        journal["records"] = [
-            {"path": str(p), "stage": str(s) if s else None,
-             "trash": str(t) if t else None} for p, s, t, _e in staged]
         if not _is_recovery:
-            m.write_journal(journal)
+            journal["phase"] = "swapped"
+            journal = m.write_journal(journal)
         if _inject_failure == "after_swap":
             raise ManagerError("Injected failure after swap", 4)
-        # Phase 3: services, alternatives, apt. Collect every failure.
-        if touched_unit and not m.sandbox and m.systemd_running():
-            result = m.run(["systemctl", "daemon-reload"], privileged=True,
-                           check=False, capture=True)
+        # Phase 4: runtime reconcile + verification (SEC-017).
+        if (systemd_touched or units) and not m.sandbox:
+            result = m.run(["systemctl", "daemon-reload"],
+                           privileged=True, check=False, capture=True)
             if result.returncode != 0:
                 failures.append("systemctl daemon-reload failed")
-        for entry, _path, _copy in reversed(prepared):
+        desired_services = {
+            entry["unit"]: entry for entry, _p, _c in prepared
+            if entry.get("kind") == "service"}
+        pre_services = {}
+        if pre_prepared:
+            pre_services = {
+                entry["unit"]: entry for entry, _p, _c in pre_prepared
+                if entry.get("kind") == "service"}
+        for unit in sorted(units):
+            entry = desired_services.get(unit) \
+                or pre_services.get(unit)
+            if entry is None:
+                if m.sandbox:
+                    continue
+                # Legacy/manual backup without a runtime entry:
+                # preserve the current runtime state exactly.
+                entry = {"kind": "service", "unit": unit,
+                         **m.service_state(unit)}
+            if _inject_failure == "during_services":
+                failures.append("Injected failure during services")
+                break
+            # Config/unit/prefix touched: an active unit must be
+            # restarted onto the restored files, not left running
+            # the old generation.
+            failures.extend(reconcile_service(
+                m, entry, restart_if_active=True))
+            _file, active = _service_desired(entry)
+            if active == "active" and unit.endswith("-fpm.service"):
+                failures.extend(verify_fpm_sockets(m, unit))
+        if nginx_touched:
+            entry = desired_services.get("nginx.service") \
+                or pre_services.get("nginx.service")
+            _file, active = _service_desired(entry) if entry \
+                else (None, "active")
+            try:
+                m.nginx_test_and_reload(
+                    expected_active=(active == "active"))
+            except Exception as exc:
+                failures.append(f"nginx: {exc}")
+        for entry, _p, _c in prepared:
             kind = entry.get("kind")
             try:
-                if _inject_failure == "during_services" \
-                        and kind == "service":
-                    raise ManagerError("Injected failure during services", 4)
-                if kind == "service":
-                    unit = entry["unit"]
-                    if entry.get("masked"):
-                        actions = ["mask"]
-                    else:
-                        actions = ["unmask",
-                                   "enable" if entry.get("enabled")
-                                   else "disable"]
-                        if entry.get("active"):
-                            actions.append("start")
-                        elif entry.get("active") is False:
-                            actions.append("stop")
-                    for action in actions:
-                        result = m.service(action, unit)
-                        if result.returncode != 0 and not m.sandbox \
-                                and m.systemd_running():
-                            failures.append(
-                                f"systemctl {action} {unit} failed")
-                    if not m.sandbox and m.systemd_running() \
-                            and entry.get("active"):
-                        if m.service_state(unit).get("active") is not True:
-                            failures.append(
-                                f"{unit} is not active after restore")
-                elif kind == "alternatives":
+                if kind == "alternatives" and not m.sandbox:
                     target = entry.get("target")
                     if target:
                         switch_cli(m, target, record_backup=False)
-                    elif not m.sandbox:
+                        if entry.get("priority") not in (None, 100):
+                            m.run(["update-alternatives", "--install",
+                                   "/usr/bin/php", "php", target,
+                                   str(entry["priority"])],
+                                  privileged=True)
+                            m.run(["update-alternatives", "--set",
+                                   "php", target], privileged=True)
+                        if entry.get("mode") == "auto":
+                            m.run(["update-alternatives", "--auto",
+                                   "php"], privileged=True)
+                    else:
                         current = m.alternatives_target()
                         if current:
                             result = m.run(
-                                ["update-alternatives", "--remove", "php",
-                                 current], privileged=True, check=False,
-                                capture=True)
+                                ["update-alternatives", "--remove",
+                                 "php", current], privileged=True,
+                                check=False, capture=True)
                             if result.returncode != 0:
-                                failures.append("alternatives remove failed")
-                elif kind == "apt_removed" and entry.get("packages"):
-                    pins = []
-                    for pkg in entry["packages"]:
-                        if isinstance(pkg, dict) and pkg.get("version"):
-                            pins.append(f"{pkg['name']}={pkg['version']}")
-                        else:
-                            pins.append(pkg["name"] if isinstance(pkg, dict)
-                                        else pkg)
-                    result = m.run(
-                        ["apt-get", "install", "-y"] + pins,
-                        privileged=True, check=False, capture=True,
-                        env=_build_env("/tmp"))
-                    if result.returncode != 0 and not m.sandbox:
-                        failures.append("apt reinstall failed: "
-                                        + (result.stderr or "")[-500:])
-            except Exception as exc:  # keep restoring the rest, report all
-                failures.append(f"{kind}: {exc}")
-        if touched_nginx:
-            try:
-                m.nginx_test_and_reload()
+                                failures.append(
+                                    "alternatives remove failed")
+                    got = m.alternatives_state()
+                    if got["target"] != target:
+                        failures.append(
+                            f"alternatives target={got['target']}, "
+                            f"want {target}")
+                    if entry.get("mode") and got["mode"] != entry["mode"]:
+                        failures.append(
+                            f"alternatives mode={got['mode']}, "
+                            f"want {entry['mode']}")
+                elif kind == "supervisor" and not m.sandbox:
+                    for cmd in (["supervisorctl", "reread"],
+                                ["supervisorctl", "update"]):
+                        result = m.run(cmd, privileged=True,
+                                       check=False, capture=True)
+                        if result.returncode != 0:
+                            failures.append(
+                                f"{' '.join(cmd)} failed")
+                    program = entry["program"]
+                    if entry.get("state") == "RUNNING":
+                        result = m.run(
+                            ["supervisorctl", "restart", program],
+                            privileged=True, check=False, capture=True)
+                        if result.returncode != 0:
+                            failures.append(
+                                f"supervisor restart {program} failed")
+                    elif entry.get("state") == "STOPPED":
+                        m.run(["supervisorctl", "stop", program],
+                              privileged=True, check=False,
+                              capture=True)
+                    if entry.get("state") in ("RUNNING", "STOPPED"):
+                        got = supervisor_state(m, program)
+                        if got != entry["state"]:
+                            failures.append(
+                                f"supervisor {program} state={got}, "
+                                f"want {entry['state']}")
             except Exception as exc:
-                if _is_recovery:
-                    # Files/services are back to the pre-rollback
-                    # state; a reload failure here must not strand the
-                    # transaction journal. The original rollback error
-                    # is still reported to the operator.
-                    print(f"Warning: nginx reload failed during "
-                          f"recovery: {exc}")
-                else:
-                    failures.append(f"nginx: {exc}")
+                failures.append(f"{kind}: {exc}")
+        failures.extend(verify_apt_desired(m, prepared))
         if failures:
             raise ManagerError(
-                "Rollback incomplete. Failures: " + "; ".join(failures), 4)
+                "Rollback incomplete. Failures: "
+                + "; ".join(failures), 4)
     except BaseException as exc:
-        for _path, stage, _trash, _entry in staged:
-            if stage is not None and (stage.exists() or stage.is_symlink()):
-                m.remove_system_path(stage)
-        if swapped and pre_id and not _is_recovery:
-            # SEC-010: recover the exact pre-rollback state.
-            try:
-                restore_backup(m, pre_id, _is_recovery=True)
-            except Exception as recovery_exc:
+        if _is_recovery:
+            raise
+        if not mutated:
+            cleanup = _cleanup_transaction_artifacts(
+                m, prepared, [tx])
+            if cleanup:
                 journal["phase"] = "recovery-failed"
                 m.write_journal(journal)
                 raise ManagerError(
-                    f"Rollback failed ({exc}) and pre-rollback recovery "
-                    f"also failed ({recovery_exc}); journal and "
-                    f".pre-rollback-* data kept, run 'php-manager "
-                    f"recover' after fixing the cause", 4) from exc
-            for _path, _stage, trash, _entry in staged:
-                if trash is not None and (trash.exists()
-                                          or trash.is_symlink()):
-                    m.remove_system_path(trash)
+                    f"Rollback failed ({exc}); stage cleanup also "
+                    f"failed ({'; '.join(cleanup)}); journal kept",
+                    4) from exc
             m.clear_journal()
+            raise
+        # SEC-010/017/018: recover exact pre-rollback state,
+        # including APT scope and runtime; journal survives any
+        # recovery or verification failure.
+        recovery_tx = journal.get("recovery_transaction_id") \
+            or uuid.uuid4().hex
+        journal["recovery_transaction_id"] = recovery_tx
+        journal["phase"] = "recovering"
+        journal = m.write_journal(journal)
+        try:
+            restore_backup(m, pre_id, _is_recovery=True,
+                           _transaction_id=recovery_tx,
+                           _journal=journal)
+        except Exception as recovery_exc:
+            journal["phase"] = "recovery-failed"
+            m.write_journal(journal)
+            raise ManagerError(
+                f"Rollback failed ({exc}) and pre-rollback recovery "
+                f"also failed ({recovery_exc}); journal and "
+                "transaction artifacts kept, run 'php-manager "
+                "recover' after fixing the cause", 4) from exc
+        journal["phase"] = "recovered"
+        journal = m.write_journal(journal)
+        cleanup = _cleanup_transaction_artifacts(
+            m, pre_prepared, [tx, recovery_tx])
+        if cleanup:
             raise ManagerError(
                 f"Rollback failed ({exc}); pre-rollback state "
-                f"({pre_id}) was restored", 4) from exc
-        if not _is_recovery:
-            m.clear_journal()
-        raise
-    for _path, _stage, trash, _entry in staged:
-        if trash is not None and (trash.exists() or trash.is_symlink()):
-            m.remove_system_path(trash)
+                f"({pre_id}) restored and verified, but artifact "
+                f"cleanup failed ({'; '.join(cleanup)}); journal "
+                "kept for 'php-manager recover'", 4) from exc
+        m.clear_journal()
+        raise ManagerError(
+            f"Rollback failed ({exc}); pre-rollback state "
+            f"({pre_id}) was restored and verified", 4) from exc
     if not _is_recovery:
+        journal["phase"] = "committed"
+        journal = m.write_journal(journal)
+        cleanup = _cleanup_transaction_artifacts(m, prepared, [tx])
+        if cleanup:
+            raise ManagerError(
+                "Rollback committed and verified, but artifact "
+                f"cleanup failed ({'; '.join(cleanup)}); journal "
+                "kept for 'php-manager recover'", 4)
         m.clear_journal()
     m.log("rollback", backup_id)
     return backup_id
 
 
 def recover_transaction(m):
-    """SEC-010: recover an interrupted (killed) rollback transaction
-    from its journal by restoring the pre-rollback snapshot, then
-    cleaning staged/trash paths recorded in the journal."""
+    """SEC-010/016/017/018: recover an interrupted transaction.
+
+    Journal is HMAC-validated; cleanup paths are derived from the
+    validated manifest + transaction IDs, never read from the
+    journal. Journal is cleared only after the restored runtime
+    and APT state verify and cleanup succeeds.
+    """
+    m.require_root_for_mutation()
     journal = m.read_journal()
     if journal is None:
         print("No unfinished rollback transaction.")
         return None
-    pre_id = journal.get("pre_rollback_id")
-    if not pre_id or not BACKUP_ID_RE.fullmatch(str(pre_id)):
-        raise ManagerError("Rollback journal has no valid pre-rollback "
-                           "backup; manual recovery required", 4)
+    pre_id = journal["pre_rollback_id"]
+    backup_id = journal["backup_id"]
+    _d, _mf, pre_prepared = _validate_backup(m, pre_id)
+    _d, _mf, target_prepared = _validate_backup(m, backup_id)
     m._recovering = True
     try:
-        restore_backup(m, pre_id, _is_recovery=True)
+        if journal["phase"] == "committed" \
+                and journal.get("transaction_kind") == "apt":
+            # Commit point is written only after perform+verify
+            # succeeded; backup_id here is the pre-transaction
+            # rollback backup, not the desired state, so verifying
+            # against it would wedge the journal forever. Only
+            # exact derived artifacts remain to clean.
+            cleanup = _cleanup_transaction_artifacts(
+                m, target_prepared + pre_prepared,
+                [journal["transaction_id"]])
+            if cleanup:
+                raise ManagerError(
+                    "Artifact cleanup failed: " + "; ".join(cleanup)
+                    + "; journal kept", 4)
+            m.clear_journal()
+            m.log("recover-committed-apt", backup_id)
+            print("APT transaction was already committed and "
+                  "verified before interruption; transaction "
+                  "journal cleared.")
+            return backup_id
+        if journal["phase"] == "committed":
+            failures = _verify_restored_runtime(
+                m, target_prepared, pre_prepared)
+            if failures:
+                raise ManagerError(
+                    "Committed rollback runtime verification failed: "
+                    + "; ".join(failures)
+                    + "; journal kept", 4)
+            cleanup = _cleanup_transaction_artifacts(
+                m, target_prepared, [journal["transaction_id"]])
+            if cleanup:
+                raise ManagerError(
+                    "Artifact cleanup failed: " + "; ".join(cleanup)
+                    + "; journal kept", 4)
+            m.clear_journal()
+            m.log("recover-committed", backup_id)
+            print(f"Rollback {backup_id} was already committed and "
+                  "verified; transaction journal cleared.")
+            return backup_id
+        if journal["phase"] == "recovered":
+            failures = _verify_restored_runtime(m, pre_prepared)
+            if failures:
+                raise ManagerError(
+                    "Recovered state verification failed: "
+                    + "; ".join(failures) + "; journal kept", 4)
+            cleanup = _cleanup_transaction_artifacts(
+                m, pre_prepared,
+                [journal["transaction_id"],
+                 journal["recovery_transaction_id"]])
+            if cleanup:
+                raise ManagerError(
+                    "Artifact cleanup failed: " + "; ".join(cleanup)
+                    + "; journal kept", 4)
+            m.clear_journal()
+            m.log("recover", pre_id)
+            print(f"Recovered pre-rollback state {pre_id} verified; "
+                  "transaction journal cleared.")
+            return pre_id
+        recovery_tx = journal.get("recovery_transaction_id") \
+            or uuid.uuid4().hex
+        journal["recovery_transaction_id"] = recovery_tx
+        journal["phase"] = "recovering"
+        journal = m.write_journal(journal)
+        try:
+            restore_backup(m, pre_id, _is_recovery=True,
+                           _transaction_id=recovery_tx,
+                           _journal=journal)
+        except Exception as exc:
+            journal["phase"] = "recovery-failed"
+            m.write_journal(journal)
+            raise ManagerError(
+                f"Recovery failed ({exc}); journal and transaction "
+                "artifacts kept. Fix the cause and run "
+                "'php-manager recover' again.", 4) from exc
+        journal["phase"] = "recovered"
+        journal = m.write_journal(journal)
+        cleanup = _cleanup_transaction_artifacts(
+            m, pre_prepared,
+            [journal["transaction_id"], recovery_tx])
+        if cleanup:
+            raise ManagerError(
+                "Pre-rollback state restored and verified, but "
+                "artifact cleanup failed: " + "; ".join(cleanup)
+                + "; journal kept", 4)
+        m.clear_journal()
+        m.log("recover", pre_id)
+        print(f"Recovered pre-rollback state {pre_id}; runtime and "
+              "package state verified; transaction journal cleared.")
+        return pre_id
     finally:
         m._recovering = False
-    for record in journal.get("records") or []:
-        for key in ("stage", "trash"):
-            value = record.get(key)
-            if value:
-                path = Path(value)
-                if (path.exists() or path.is_symlink()) \
-                        and is_within(path, m.root):
-                    m.remove_system_path(path)
-    m.clear_journal()
-    m.log("recover", pre_id)
-    print(f"Recovered pre-rollback state {pre_id}; "
-          "transaction journal cleared.")
-    return pre_id
 
 
 def list_backups(m):
@@ -2094,23 +3326,191 @@ def list_backups(m):
     return rows
 
 
+def _run_apt_transaction(m, backup_id, pre_id, perform, verify):
+    """SEC-018: journal an APT mutation so SIGKILL/partial failure
+    is recoverable to the exact pre-transaction state."""
+    _d, _mf, backup_prepared = _validate_backup(m, backup_id)
+    _d, _mf, pre_prepared = _validate_backup(m, pre_id)
+    tx = uuid.uuid4().hex
+    journal = {
+        "schema": 1, "kind": "rollback-journal",
+        "transaction_id": tx, "recovery_transaction_id": None,
+        "backup_id": backup_id, "pre_rollback_id": pre_id,
+        "transaction_kind": "apt",
+        "host_id": host_identity(m), "phase": "apt-pending",
+        "pid": os.getpid(),
+        "created_at": datetime.now(timezone.utc).isoformat()}
+    journal = m.write_journal(journal)
+    try:
+        perform()
+        failures = verify()
+        if failures:
+            raise ManagerError(
+                "APT transaction verification failed: "
+                + "; ".join(failures), 4)
+    except BaseException as exc:
+        recovery_tx = uuid.uuid4().hex
+        journal["recovery_transaction_id"] = recovery_tx
+        journal["phase"] = "recovering"
+        journal = m.write_journal(journal)
+        try:
+            restore_backup(m, pre_id, _is_recovery=True,
+                           _transaction_id=recovery_tx,
+                           _journal=journal)
+        except Exception as recovery_exc:
+            journal["phase"] = "recovery-failed"
+            m.write_journal(journal)
+            raise ManagerError(
+                f"APT transaction failed ({exc}) and recovery also "
+                f"failed ({recovery_exc}); journal kept, run "
+                "'php-manager recover' after fixing the cause",
+                4) from exc
+        journal["phase"] = "recovered"
+        journal = m.write_journal(journal)
+        cleanup = _cleanup_transaction_artifacts(
+            m, pre_prepared, [tx, recovery_tx])
+        if cleanup:
+            raise ManagerError(
+                f"APT transaction failed ({exc}); pre-transaction "
+                "state restored and verified, but cleanup failed "
+                f"({'; '.join(cleanup)}); journal kept", 4) from exc
+        m.clear_journal()
+        raise ManagerError(
+            f"APT transaction failed ({exc}); exact "
+            "pre-transaction state was restored and verified",
+            4) from exc
+    journal["phase"] = "committed"
+    journal = m.write_journal(journal)
+    cleanup = _cleanup_transaction_artifacts(m, backup_prepared, [tx])
+    if cleanup:
+        raise ManagerError(
+            "APT transaction committed and verified, but cleanup "
+            f"failed ({'; '.join(cleanup)}); journal kept", 4)
+    m.clear_journal()
+
+
+def _download_apt_artifacts(m, backup, packages):
+    """Cache exact .deb artifacts in the backup so rollback does
+    not depend on the archive still carrying the version."""
+    if m.sandbox:
+        return []
+    backup._ensure()
+    apt_dir = backup.dir / "apt"
+    apt_dir.mkdir(parents=True, exist_ok=True)
+    apt_dir.chmod(0o700)
+    pins = [f"{pkg['name']}={pkg['version']}" for pkg in packages]
+    result = m.run(["apt-get", "download"] + pins, privileged=True,
+                   check=False, capture=True, cwd=str(apt_dir),
+                   env=_apt_env())
+    if result.returncode != 0:
+        raise ManagerError(
+            "Cannot cache exact .deb artifacts for rollback; "
+            "refusing APT removal: "
+            + (result.stderr or "")[-500:], 3)
+    artifacts = []
+    by_name = {}
+    for deb in sorted(apt_dir.glob("*.deb")):
+        fields = m.capture(
+            ["dpkg-deb", "-f", str(deb), "Package", "Version",
+             "Architecture"], check=False)
+        values = {}
+        for line in fields.splitlines():
+            if ": " in line:
+                key, value = line.split(": ", 1)
+                values[key] = value.strip()
+        by_name[values.get("Package")] = (deb, values)
+        deb.chmod(0o600)
+    for pkg in packages:
+        found = by_name.get(pkg["name"])
+        if not found or found[1].get("Version") != pkg["version"]:
+            raise ManagerError(
+                f"Exact .deb artifact missing/mismatched for "
+                f"{pkg['name']}={pkg['version']}; refusing removal", 3)
+        artifacts.append({"name": pkg["name"],
+                          "file": f"apt/{found[0].name}",
+                          "sha256": file_digest(found[0])})
+    return artifacts
+
+
+
 def install_dependencies(m, with_nginx=False):
+    """SEC-018: install only missing packages, simulation-checked,
+    journaled, and recoverable to the exact pre-state. A simulation
+    that would upgrade/remove existing packages is refused."""
     m.preflight_mutating()
     packages = list(BUILD_PACKAGES) + (["nginx"] if with_nginx else [])
     if m.dry_run:
         print(m.t("dry_run"))
-        print("apt-get install -y " + " ".join(packages))
+        print("apt-get install -y --no-install-recommends "
+              + " ".join(packages))
+        return
+    if m.sandbox:
+        print(m.t("info_deps"))
         return
     print(m.t("info_deps"))
-    env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
     apt = ["apt-get", "-o", "Acquire::Retries=2",
            "-o", "Acquire::http::Timeout=30",
            "-o", "Acquire::https::Timeout=30"]
-    m.run(apt + ["update"], privileged=True, env=env)
-    m.run(apt + ["install", "-y", "--no-install-recommends"] + packages,
-          privileged=True, env=env)
-    m.log("dependencies", ",".join(packages))
+    m.run(apt + ["update"], privileged=True, env=_apt_env())
+    inst, remv, _conf = _apt_simulate(m, ["install"] + packages)
+    if remv:
+        raise ManagerError(
+            "Dependency install would remove packages: "
+            + ", ".join(sorted(remv)) + "; refusing", 3)
+    if not inst:
+        print("Build dependencies already installed.")
+        return
+    current = {pkg["name"]: pkg
+               for pkg in apt_state_snapshot(m, sorted(inst))}
+    changed = [name for name in inst
+               if current[name]["state"] == "installed"]
+    if changed:
+        raise ManagerError(
+            "Dependency install would upgrade/change installed "
+            "packages: " + ", ".join(sorted(changed))
+            + "; refusing (handle dependencies manually)", 3)
+    scope = sorted(inst)
+    backup = Backup(m, "dependencies")
+    backup.snapshot_apt_state(scope)
+    backup_id = backup.save()
+    pre = Backup(m, "pre-rollback")
+    pre.snapshot_apt_state(scope)
+    pre_id = pre.save()
+    pins = [f"{name}={inst[name]}" for name in scope]
 
+    def perform():
+        result = _apt_run(m, ["install", "--"] + pins)
+        if result.returncode != 0:
+            raise ManagerError(
+                "apt dependency install failed: "
+                + (result.stderr or "")[-500:], 4)
+        for name in packages:
+            if name in inst:
+                m.run(["apt-mark", "manual", name], privileged=True,
+                      check=False, capture=True, env=_apt_env())
+
+    def verify():
+        failures = []
+        after = {pkg["name"]: pkg
+                 for pkg in apt_state_snapshot(m, scope)}
+        for name in scope:
+            got = after[name]
+            if got["state"] != "installed" \
+                    or got["version"] != inst[name]:
+                failures.append(
+                    f"package {name} state={got['state']} "
+                    f"version={got['version']}, want installed "
+                    f"{inst[name]}")
+            want_mark = "manual" if name in packages else "auto"
+            if got["mark"] != want_mark:
+                failures.append(
+                    f"package {name} mark={got['mark']}, "
+                    f"want {want_mark}")
+        return failures
+
+    _run_apt_transaction(m, backup_id, pre_id, perform, verify)
+    print(m.t("backup_created", id=backup_id))
+    m.log("dependencies", ",".join(packages))
 
 def missing_packages(m, packages):
     if m.sandbox:
@@ -2314,11 +3714,26 @@ def secure_copy_tree(source, destination, allowed_prefix):
 
 
 def normalize_stage_modes(stage):
-    """Build umask can leave prefix dirs 0700/0770; FPM pool and worker
-    users must traverse the prefix. Directories become 0755."""
-    for item in [Path(stage)] + [d for d in Path(stage).rglob("*")
-                                 if d.is_dir() and not d.is_symlink()]:
-        item.chmod(0o755)
+    """Build umask can leave prefix dirs 0700/0770; FPM pool and
+    worker users must traverse the prefix. Directories become
+    0755, fd-relative so a planted symlink dir is never chmodded
+    through (SEC-015)."""
+    def walk(dir_fd):
+        os.fchmod(dir_fd, 0o755)
+        for name in os.listdir(dir_fd):
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW,
+                                dir_fd=dir_fd)
+                try:
+                    walk(child)
+                finally:
+                    os.close(child)
+    fd = os.open(stage, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        walk(fd)
+    finally:
+        os.close(fd)
 
 def tune_ini_content(m, version, opcache_so=None):
     mem_kb = 0
@@ -2413,7 +3828,7 @@ WantedBy=multi-user.target
 
 def setup_fpm(m, version, backup=None, pools_from=None, start=True):
     """Create per-version FPM config, pools and systemd unit; start it."""
-    m.preflight_mutating()
+    m.preflight_mutating(need_systemd=True)
     row = m.find_installed(version)
     if not row or row["kind"] != "managed":
         raise ManagerError(m.t("err_not_installed", version=version), 3)
@@ -2486,30 +3901,32 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
     m.write_system_file(unit_path, unit_content(m, version))
     # Runtime + log locations for the config test and the service.
     run_dir = m.p(f"/run/php-src-{version}")
-    if m.sandbox or os.geteuid() == 0:
-        run_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        m.run(["install", "-d", "-m", "0755", str(run_dir)], privileged=True)
+    if run_dir.is_symlink():
+        raise ManagerError(f"Refusing symlinked FPM run dir: {run_dir}", 4)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.chmod(0o755)
     fpm_binary = prefix / "sbin" / "php-fpm"
     if fpm_binary.exists() and not m.sandbox:
         m.run([str(fpm_binary), "-tt", "--fpm-config",
                str(prefix / "etc" / "php-fpm.conf")], capture=True)
-    if start:
-        if not m.sandbox:
-            m.run(["systemctl", "daemon-reload"], privileged=True,
-                  check=False)
-        m.service("enable", m.unit_name(version))
-        m.service("restart", m.unit_name(version))
-        if m.systemd_running():
-            socket = Path(m.socket_path(version))
-            for _ in range(50):
-                if socket.exists():
-                    break
-                time.sleep(0.1)
-            if not socket.exists():
+    if start and not m.sandbox:
+        result = m.run(["systemctl", "daemon-reload"], privileged=True,
+                       check=False, capture=True)
+        if result.returncode != 0:
+            raise ManagerError("systemctl daemon-reload failed", 4)
+        for action in ("enable", "restart"):
+            result = m.service(action, m.unit_name(version))
+            if result.returncode != 0:
                 raise ManagerError(
-                    f"FPM socket did not appear: {socket} "
-                    f"(check: journalctl -u {m.unit_name(version)})")
+                    f"systemctl {action} {m.unit_name(version)} "
+                    "failed", 4)
+        state = m.service_state(m.unit_name(version))
+        if not state["active"] or state["unit_file_state"] != "enabled":
+            raise ManagerError(
+                f"FPM unit not enabled/active after setup: {state}", 4)
+        failures = verify_fpm_sockets(m, m.unit_name(version))
+        if failures:
+            raise ManagerError("; ".join(failures), 4)
     if own_backup:
         backup_id = backup.save()
         print(m.t("backup_created", id=backup_id))
@@ -2520,20 +3937,31 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
 
 
 def restart_fpm(m, version):
-    """Graceful FPM reload when running (avoids a 502 window)."""
+    """Graceful FPM reload when running; verify unit + sockets.
+    Any failure raises (SEC-017) instead of reporting success."""
     unit = m.unit_name(version)
-    if m.systemd_running() and m.service_state(unit).get("active"):
-        m.service("reload", unit)
-    else:
+    if m.sandbox or m.dry_run:
         m.service("restart", unit)
-    if m.systemd_running():
-        socket = Path(m.socket_path(version))
-        for _ in range(50):
-            if socket.exists():
-                break
-            time.sleep(0.1)
+        return
+    if not m.systemd_running():
+        raise ManagerError(
+            "systemd is not running; cannot restart/verify FPM", 4)
+    action = "reload" if m.service_state(unit)["active"] else "restart"
+    result = m.service(action, unit)
+    if result.returncode != 0:
+        # Reload can fail on a wedged master; one restart attempt,
+        # then fail loudly.
+        result = m.service("restart", unit)
+        if result.returncode != 0:
+            raise ManagerError(f"FPM {action}/restart failed: {unit}", 4)
+    if not m.service_state(unit)["active"]:
+        raise ManagerError(f"FPM unit not active after {action}: {unit}", 4)
+    failures = verify_fpm_sockets(m, unit)
+    if failures:
+        raise ManagerError("; ".join(failures), 4)
 
 def apply_tune(m, version, max_children=None):
+    m.preflight_mutating(need_systemd=True)
     validate_version(version, branch_ok=True)
     if max_children is not None and not 1 <= max_children <= 1000:
         raise ManagerError("max_children must be between 1 and 1000", 2)
@@ -2541,6 +3969,7 @@ def apply_tune(m, version, max_children=None):
     if not row:
         raise ManagerError(m.t("err_not_installed", version=version), 3)
     backup = Backup(m, "tune")
+    backup.snapshot_service(m.unit_name(version))
     if row["kind"] == "managed":
         conf_dirs = [m.prefix(version) / "etc" / "conf.d"]
     else:
@@ -2611,6 +4040,57 @@ def apply_tune(m, version, max_children=None):
     return backup_id
 
 
+def chown_tree_no_follow(root, user):
+    """SEC-015: fd-relative chown; never follow a swapped symlink."""
+    import pwd
+    entry = pwd.getpwnam(user)
+    uid, gid = entry.pw_uid, entry.pw_gid
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise ManagerError(f"Refusing chown of non-directory: {root}", 4)
+
+    def walk(dir_fd):
+        os.fchown(dir_fd, uid, gid)
+        for name in os.listdir(dir_fd):
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW,
+                                dir_fd=dir_fd)
+                try:
+                    if os.fstat(child).st_ino != info.st_ino:
+                        raise ManagerError(
+                            "Work tree changed during chown", 4)
+                    walk(child)
+                finally:
+                    os.close(child)
+            else:
+                os.chown(name, uid, gid, dir_fd=dir_fd,
+                         follow_symlinks=False)
+
+    fd = os.open(root, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        walk(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_stage_file(dir_fd, name, data):
+    """Write a file inside a build-user-owned stage dir fd-relative
+    with O_EXCL|O_NOFOLLOW, replacing any planted symlink name."""
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+    try:
+        write_all(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+
 def choose_work_parent(manager, needed, label):
     """SEC-013: pick a work filesystem that can actually hold the
     build/stage tree (e.g. /var/tmp is often a small tmpfs), instead
@@ -2618,13 +4098,31 @@ def choose_work_parent(manager, needed, label):
     directory whose per-build subdirs are chowned to the build user."""
     if manager.sandbox:
         return manager.state_dir
-    candidates = [Path("/var/tmp"), Path("/var/lib/php-manager-build")]
+    # Prefer the root-owned parent: the build user cannot rename
+    # its work dir out from under privileged operations there.
+    candidates = [Path("/var/lib/php-manager-build"), Path("/var/tmp")]
     for candidate in candidates:
         probe = _space_probe(candidate)
         if shutil.disk_usage(probe).free >= needed + 64 * 1024 * 1024:
-            if candidate == candidates[1] and not candidate.exists():
-                candidate.mkdir(parents=True, exist_ok=True)
+            if candidate == candidates[0]:
+                if candidate.is_symlink():
+                    raise ManagerError(
+                        f"Refusing symlinked work parent: {candidate}", 4)
+                if not candidate.exists():
+                    candidate.mkdir(parents=True, exist_ok=True)
+                info = candidate.lstat()
+                if info.st_uid != 0:
+                    raise ManagerError(
+                        f"Work parent not root-owned/safe: {candidate}",
+                        4)
+                # A fresh mkdir under a restrictive umask lands
+                # group-writable (0750); normalize before verifying
+                # instead of refusing our own directory.
                 candidate.chmod(0o711)
+                if candidate.lstat().st_mode & 0o022:
+                    raise ManagerError(
+                        f"Work parent not root-owned/safe: {candidate}",
+                        4)
             return candidate
     raise ManagerError(
         f"Insufficient disk space for {label} on every work "
@@ -2641,7 +4139,7 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         raise ManagerError(
             f"PHP {version} is {m.t('unsupported')}; "
             "pass --allow-unsupported to install it anyway.", 3)
-    m.preflight_mutating()
+    m.preflight_mutating(need_systemd=True)
     prefix = m.prefix(version)
     if prefix.exists() or prefix.is_symlink():
         raise ManagerError(m.t("err_prefix_exists", path=prefix), 3)
@@ -2683,6 +4181,7 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         cache.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="build-", dir=str(cache)))
     backup = Backup(m, "install")
+    backup.snapshot_service(f"php-src-{version}-fpm.service")
     backup.snapshot(prefix)
     backup.snapshot(m.p(f"/etc/systemd/system/php-src-{version}-fpm.service"))
     backup.save()  # persisted before download/build/install
@@ -2722,7 +4221,7 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
                 "-xJf", str(tarball), "-C", str(work)],
             cwd=work, env=_build_env(work))
         if drop and not m.sandbox:
-            m.run(["chown", "-R", f"{user}:", str(work)], privileged=True)
+            chown_tree_no_follow(work, user)
         help_out = m.capture(
             (["runuser", "-u", user, "--"] if drop and not m.sandbox else [])
             + ["./configure", "--help"], cwd=source_dir,
@@ -2759,15 +4258,48 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         run_as_build_user(m, ["make", "install", f"INSTALL_ROOT={stage}"],
                           cwd=source_dir, env=env)
         staged_prefix = stage / str(prefix).lstrip("/")
-        (staged_prefix / "etc" / "conf.d").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_dir / "php.ini-production",
-                     staged_prefix / "etc" / "php.ini")
-        marker = {"version": version, "sha256": release["sha256"],
-                  "source": url, "supported": release.get("supported"),
-                  "installed_at": datetime.now(timezone.utc).isoformat(),
-                  "skipped_flags": skipped}
-        (staged_prefix / ".php-manager.json").write_text(
-            json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+        # SEC-015: root writes into the build-user-owned stage are
+        # fd-relative O_NOFOLLOW; a planted symlink cannot redirect
+        # them outside the stage.
+        prefix_fd = os.open(staged_prefix, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            try:
+                os.mkdir("etc", 0o755, dir_fd=prefix_fd)
+            except FileExistsError:
+                pass
+            etc_fd = os.open("etc", os.O_RDONLY | os.O_NOFOLLOW,
+                             dir_fd=prefix_fd)
+            try:
+                try:
+                    os.mkdir("conf.d", 0o755, dir_fd=etc_fd)
+                except FileExistsError:
+                    pass
+                ini_fd = os.open(
+                    source_dir / "php.ini-production",
+                    os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    ini_data = b""
+                    while True:
+                        chunk = os.read(ini_fd, 65536)
+                        if not chunk:
+                            break
+                        ini_data += chunk
+                finally:
+                    os.close(ini_fd)
+                _write_stage_file(etc_fd, "php.ini", ini_data)
+            finally:
+                os.close(etc_fd)
+            marker = {"version": version, "sha256": release["sha256"],
+                      "source": url,
+                      "supported": release.get("supported"),
+                      "installed_at": datetime.now(
+                          timezone.utc).isoformat(),
+                      "skipped_flags": skipped}
+            _write_stage_file(
+                prefix_fd, ".php-manager.json",
+                (json.dumps(marker, indent=2) + "\n").encode())
+        finally:
+            os.close(prefix_fd)
         normalize_stage_modes(staged_prefix)
         problems = scan_stage(staged_prefix, prefix)
         if problems:
@@ -2781,34 +4313,18 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
             (opt_parent, tree_size(staged_prefix), "staged PHP prefix"),
             (m.backup_root, tree_size(staged_prefix),
              "pre-rollback backup")])
-        if m.sandbox or os.geteuid() == 0:
-            # SEC-006: fd-relative validated copy, no TOCTOU window
-            # between scan_stage and the privileged rename.
-            secure_copy_tree(staged_prefix, tmp_prefix, prefix)
-            problems = scan_stage(tmp_prefix, prefix)
-            if problems:
-                m.remove_system_path(tmp_prefix)
-                raise ManagerError("Installed stage rejected: "
-                                   + "; ".join(problems[:10]), 4)
-            os.rename(tmp_prefix, prefix)
-        else:
-            # Non-root invoker: stage under state dir (user-owned), then
-            # one privileged copy of the already-validated tree; the
-            # destination name is pid-unique and re-scanned via marker
-            # version check below. Root invocation is the supported
-            # path for the strict fd-relative guarantee.
-            m.run(["cp", "-a", "--", str(staged_prefix), str(tmp_prefix)],
-                  privileged=True)
-            m.run(["chown", "-R", "root:root", str(tmp_prefix)],
-                  privileged=True)
-            # SEC-012: sudo path verifies the privileged copy too.
-            m._verify_privileged_file(
-                tmp_prefix / "bin" / "php",
-                file_digest(staged_prefix / "bin" / "php"))
-            m.run(["mv", str(tmp_prefix), str(prefix)], privileged=True)
-            m._verify_privileged_file(
-                prefix / "bin" / "php",
-                file_digest(staged_prefix / "bin" / "php"))
+        # SEC-006/015: fd-relative validated copy for root and
+        # whole-process sudo alike; no cp -a of a build-user-owned
+        # staging tree, ever. Non-root invokers were refused in
+        # preflight before the build started.
+        secure_copy_tree(staged_prefix, tmp_prefix, prefix)
+        problems = scan_stage(tmp_prefix, prefix)
+        if problems:
+            m.remove_system_path(tmp_prefix)
+            raise ManagerError("Installed stage rejected: "
+                               + "; ".join(problems[:10]), 4)
+        os.rename(tmp_prefix, prefix)
+        fsync_dir(prefix.parent)
         actual = m._php_version_of(prefix / "bin" / "php")
         if actual != version:
             raise ManagerError(
@@ -2963,6 +4479,7 @@ def switch_site(m, site_name, version, pool="www", allow_missing=False,
             "included snippet); refusing to report success", 3)
     backup = Backup(m, "switch-site")
     backup.snapshot(real_file)
+    backup.snapshot_service("nginx.service")
     backup.save()
     if m.dry_run:
         print(m.t("dry_run"))
@@ -3016,6 +4533,7 @@ def create_site(m, name, docroot, port, version):
     if available.exists():
         raise ManagerError(f"Site already exists: {available}", 3)
     backup = Backup(m, "create-site")
+    backup.snapshot_service("nginx.service")
     backup.snapshot(available)
     backup.snapshot(enabled)
     root_path = m.p(docroot) if docroot.startswith("/") else Path(docroot)
@@ -3053,17 +4571,10 @@ def create_site(m, name, docroot, port, version):
         if not docroot_existed and not m.dry_run:
             # Nginx/FPM workers must traverse a docroot we created;
             # never chmod a pre-existing application directory.
-            if m.sandbox or os.geteuid() == 0:
-                root_path.chmod(0o755)
-            else:
-                m.run(["chmod", "0755", str(root_path)], privileged=True)
+            root_path.chmod(0o755)
         m.write_system_file(available, vhost)
-        if m.sandbox or os.geteuid() == 0:
-            enabled.parent.mkdir(parents=True, exist_ok=True)
-            enabled.symlink_to(available)
-        else:
-            m.run(["ln", "-s", str(available), str(enabled)],
-                  privileged=True)
+        enabled.parent.mkdir(parents=True, exist_ok=True)
+        enabled.symlink_to(available)
         m.nginx_test_and_reload()
     except Exception:
         backup.save()
@@ -3077,7 +4588,7 @@ def create_site(m, name, docroot, port, version):
 
 
 def switch_worker(m, file_path, version, allow_missing=False):
-    m.preflight_mutating()
+    m.preflight_mutating(need_systemd=True)
     row = m.find_installed(version)
     if not row:
         raise ManagerError(m.t("err_not_installed", version=version), 3)
@@ -3117,6 +4628,11 @@ def switch_worker(m, file_path, version, allow_missing=False):
     unit = path.name if path.suffix == ".service" else None
     if unit:
         backup.snapshot_service(unit)
+    supervisor_programs = re.findall(r"^\[program:([^\]]+)\]",
+                                     text, re.M) \
+        if "supervisor" in str(path) else []
+    for program in supervisor_programs:
+        backup.snapshot_supervisor(program)
     backup.save()
     if m.dry_run:
         print(m.t("dry_run"))
@@ -3125,23 +4641,37 @@ def switch_worker(m, file_path, version, allow_missing=False):
     try:
         mode = path.stat().st_mode & 0o7777
         m.write_system_file(path, new_text, mode)
-        if unit:
-            if not m.sandbox:
-                m.run(["systemctl", "daemon-reload"], privileged=True,
-                      check=False)
-            state = m.service_state(unit)
-            if state.get("active"):
-                m.service("restart", unit)
-                if m.systemd_running() and \
-                        m.service_state(unit).get("active") is False:
-                    raise ManagerError(f"Worker {unit} failed to restart")
-        elif "supervisor" in str(path) and not m.sandbox:
-            m.run(["supervisorctl", "reread"], privileged=True, check=False)
-            m.run(["supervisorctl", "update"], privileged=True, check=False)
-            for program in re.findall(r"^\[program:([^\]]+)\]",
-                                      new_text, re.M):
-                m.run(["supervisorctl", "restart", program],
-                      privileged=True, check=False)
+        if unit and not m.sandbox:
+            result = m.run(["systemctl", "daemon-reload"],
+                           privileged=True, check=False, capture=True)
+            if result.returncode != 0:
+                raise ManagerError("systemctl daemon-reload failed", 4)
+            if m.service_state(unit)["active"]:
+                result = m.service("restart", unit)
+                if result.returncode != 0 \
+                        or not m.service_state(unit)["active"]:
+                    raise ManagerError(
+                        f"Worker {unit} failed to restart", 4)
+        elif supervisor_programs and not m.sandbox:
+            for cmd in (["supervisorctl", "reread"],
+                        ["supervisorctl", "update"]):
+                result = m.run(cmd, privileged=True, check=False,
+                               capture=True)
+                if result.returncode != 0:
+                    raise ManagerError(f"{' '.join(cmd)} failed", 4)
+            for program in supervisor_programs:
+                was = next((e["state"] for e in backup.entries
+                            if e.get("kind") == "supervisor"
+                            and e.get("program") == program), "unknown")
+                if was == "RUNNING":
+                    result = m.run(
+                        ["supervisorctl", "restart", program],
+                        privileged=True, check=False, capture=True)
+                    if result.returncode != 0 \
+                            or supervisor_state(m, program) != "RUNNING":
+                        raise ManagerError(
+                            f"Supervisor program {program} failed "
+                            "to restart", 4)
     except Exception:
         backup.save()
         restore_backup(m, backup.id)
@@ -3163,7 +4693,7 @@ def extension_dir(m, version):
 
 
 def set_extension(m, version, extension, enable):
-    m.preflight_mutating()
+    m.preflight_mutating(need_systemd=True)
     if not EXT_RE.fullmatch(extension):
         raise ManagerError(f"Invalid extension name: {extension}", 2)
     row = m.find_installed(version)
@@ -3174,6 +4704,7 @@ def set_extension(m, version, extension, enable):
     ext = extension.lower()
     conf = m.prefix(version) / "etc" / "conf.d" / f"20-{ext}.ini"
     backup = Backup(m, "extension")
+    backup.snapshot_service(m.unit_name(version))
     backup.snapshot(conf)
     backup.save()
     if m.dry_run:
@@ -3203,10 +4734,17 @@ def set_extension(m, version, extension, enable):
         loaded = ext in m.extensions(version)
         if enable and not loaded:
             raise ManagerError(f"Extension {ext} did not load")
-        if not enable and loaded and ext not in ("opcache",):
-            # Built-in extensions stay loaded; report honestly.
-            print(f"Warning: {ext} is still loaded (built-in?).")
+        if not enable and loaded:
+            raise ManagerError(
+                f"Extension {ext} is still loaded after disable "
+                "(built-in extensions cannot be disabled); "
+                "desired state not reached", 4)
         restart_fpm(m, version)
+        loaded = ext in m.extensions(version)
+        if loaded != enable:
+            raise ManagerError(
+                f"Extension {ext} loaded={loaded} after FPM "
+                f"restart, want {enable}", 4)
     except Exception:
         backup.save()
         restore_backup(m, backup.id)
@@ -3263,43 +4801,31 @@ def _verify_pecl_package_xml(source, name, pin):
 
 
 def install_artifact(m, source, target, digest):
-    """SEC-012/014: one privileged artifact-install path for root and
-    sudo alike -- stage beside the target, checksum the staged file,
-    atomic rename, checksum the result. A sudo install is never a
-    direct unverified copy from a build-user-owned path."""
+    """SEC-012/014/015: one privileged artifact-install path for
+    root and whole-process sudo alike -- verified copy beside the
+    target, checksum, atomic rename, checksum the result. Never a
+    privileged copy command reading a build-user-owned path."""
     source, target = Path(source), Path(target)
-    if m.sandbox or os.geteuid() == 0:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent),
-                                        prefix=".artifact-")
-        os.close(fd)
-        Path(tmp_name).unlink()
-        try:
-            copy_stream_verified(source, tmp_name,
-                                 expected_sha256=digest)
-            os.chmod(tmp_name, 0o755)
-            os.replace(tmp_name, target)
-            fsync_dir(target.parent)
-        except BaseException:
-            Path(tmp_name).unlink(missing_ok=True)
-            raise
-    else:
-        staged = target.parent / f".{target.name}.artifact-{os.getpid()}"
-        try:
-            m.run(["install", "-D", "-m", "0755", "--", str(source),
-                   str(staged)], privileged=True)
-            m._verify_privileged_file(staged, digest)
-            m.run(["mv", "--", str(staged), str(target)],
-                  privileged=True)
-        except BaseException:
-            m.run(["rm", "-f", "--", str(staged)], privileged=True,
-                  check=False, capture=True)
-            raise
+    m.require_root_for_mutation()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent),
+                                    prefix=".artifact-")
+    os.close(fd)
+    Path(tmp_name).unlink()
+    try:
+        copy_stream_verified(source, tmp_name,
+                             expected_sha256=digest)
+        os.chmod(tmp_name, 0o755)
+        os.replace(tmp_name, target)
+        fsync_dir(target.parent)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
     m._verify_privileged_file(target, digest)
 
 
 def install_pecl(m, version, extension, expected_sha256=None):
-    m.preflight_mutating()
+    m.preflight_mutating(need_systemd=True)
     name, _, pin = extension.partition(":")
     if not EXT_RE.fullmatch(name) or (pin and not re.fullmatch(
             r"[0-9][0-9A-Za-z.-]*", pin)):
@@ -3400,7 +4926,7 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
             source = candidates[0]
         _verify_pecl_package_xml(source, name, pin)
         if drop and not m.sandbox:
-            m.run(["chown", "-R", f"{user}:", str(work)], privileged=True)
+            chown_tree_no_follow(work, user)
         env = _build_env(work)
         phpize = m.prefix(version) / "bin" / "phpize"
         php_config = m.prefix(version) / "bin" / "php-config"
@@ -3433,6 +4959,7 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
             raise ManagerError("PECL artifact rejected (hardlink/setuid)", 4)
         digest = file_digest(so)
         backup = Backup(m, "pecl")
+        backup.snapshot_service(m.unit_name(version))
         target = ext_dir / f"{name.lower()}.so"
         backup.snapshot(target)
         backup_id = backup.save()  # persisted before any mutation
@@ -3455,6 +4982,20 @@ def _apt_target_package(name, branch):
         rf"|libapache2-mod-php{re.escape(branch)})", name))
 
 
+def _is_branch_metapackage(name, version, branch, depends):
+    """Ubuntu unversioned php/php-<ext> metapackages bound to this
+    branch: version carries the branch (e.g. 2:8.3+93ubuntu2) and
+    it Depends on a target-branch package. Removing the branch
+    necessarily removes these, so they belong in the exact scope
+    (backup, .deb cache, rollback) rather than blocking retire."""
+    if not re.fullmatch(r"php(?:-[a-z0-9][a-z0-9+.-]*)?", name):
+        return False
+    bare = version.split(":", 1)[-1]
+    if not (bare == branch or bare.startswith(branch + "+")):
+        return False
+    return any(_apt_target_package(dep, branch) for dep in depends)
+
+
 def apt_php_packages(m, branch):
     """Exact installed packages for one branch, with versions pinned."""
     if not BRANCH_RE.fullmatch(branch):
@@ -3462,18 +5003,42 @@ def apt_php_packages(m, branch):
     if m.sandbox:
         return [{"name": f"php{branch}-{suffix}", "version": "1.0"}
                 for suffix in ("cli", "fpm", "common")]
-    out = m.capture(
+    result = m.run(
         ["dpkg-query", "-W",
          "-f=${Package} ${Version} ${Status}\n", f"php{branch}-*",
-         f"libapache2-mod-php{branch}"], check=False)
-    packages = []
-    for line in out.splitlines():
+         f"php{branch}", f"libapache2-mod-php{branch}",
+         "php", "php-*"], check=False, capture=True,
+        env=_apt_env())
+    if result.returncode not in (0, 1):
+        raise ManagerError("dpkg-query failed; refusing APT retire", 3)
+    packages, candidates = [], []
+    for line in (result.stdout or "").splitlines():
         parts = line.split()
         if len(parts) >= 5 and parts[2:5] == ["install", "ok", "installed"]:
             name, version = parts[0], parts[1]
-            if _apt_target_package(name, branch) \
-                    and PACKAGE_VERSION_RE.fullmatch(version):
+            if not PACKAGE_VERSION_RE.fullmatch(version):
+                continue
+            if _apt_target_package(name, branch):
                 packages.append({"name": name, "version": version})
+            elif re.fullmatch(r"php(?:-[a-z0-9][a-z0-9+.-]*)?", name):
+                candidates.append((name, version))
+    for name, version in candidates:
+        dep_result = m.run(
+            ["apt-cache", "depends", "--no-recommends",
+             "--no-suggests", "--no-conflicts", "--no-breaks",
+             "--no-replaces", "--no-enhances", name],
+            check=False, capture=True, env=_apt_env())
+        if dep_result.returncode != 0:
+            raise ManagerError(
+                "apt-cache depends failed; refusing APT retire", 3)
+        depends = []
+        for line in (dep_result.stdout or "").splitlines():
+            match = re.match(r"\s*(?:Depends|PreDepends):\s*(\S+)",
+                             line)
+            if match:
+                depends.append(match.group(1).strip("<>"))
+        if _is_branch_metapackage(name, version, branch, depends):
+            packages.append({"name": name, "version": version})
     return sorted(packages, key=lambda pkg: pkg["name"])
 
 
@@ -3484,11 +5049,15 @@ def apt_reverse_dependents(m, packages, branch):
     targets = {pkg["name"] for pkg in packages}
     outside = set()
     for pkg in packages:
-        out = m.capture(["apt-cache", "rdepends", "--installed",
-                         "--no-recommends", "--no-suggests",
-                         "--no-conflicts", "--no-breaks", "--no-replaces",
-                         "--no-enhances", pkg["name"]], check=False)
-        for line in out.splitlines():
+        result = m.run(["apt-cache", "rdepends", "--installed",
+                        "--no-recommends", "--no-suggests",
+                        "--no-conflicts", "--no-breaks", "--no-replaces",
+                        "--no-enhances", pkg["name"]], check=False,
+                       capture=True, env=_apt_env())
+        if result.returncode != 0:
+            raise ManagerError(
+                "apt-cache rdepends failed; refusing APT retire", 3)
+        for line in (result.stdout or "").splitlines():
             name = line.strip().split()[0] if line.strip() else ""
             if name and name not in targets \
                     and not _apt_target_package(name, branch) \
@@ -3503,14 +5072,19 @@ def simulate_apt_remove(m, packages, branch):
     names = [pkg["name"] for pkg in packages]
     if m.sandbox:
         return list(packages)
-    result = m.run(["apt-get", "-s", "remove", "-y", "--"] + names,
-                   check=False, capture=True)
+    result = m.run(["apt-get", "-s", "--no-install-recommends",
+                    "remove", "-y", "--"] + names,
+                   check=False, capture=True, env=_apt_env())
     if result.returncode != 0:
         raise ManagerError("APT removal simulation failed; refusing", 3)
     out = result.stdout
     by_name = {pkg["name"]: pkg for pkg in packages}
     removed, outside = [], []
     for line in out.splitlines():
+        if re.match(r"(?:Inst|Purg) ", line):
+            raise ManagerError(
+                "APT removal simulation contains install/purge; "
+                "refusing", 3)
         match = re.match(r"Remv (\S+)(?: \[([^\]]+)\])?", line)
         if match:
             name = match.group(1)
@@ -3540,7 +5114,7 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
     if consumers:
         raise ManagerError(m.t("err_consumers",
                                list=", ".join(consumers)), 3)
-    m.preflight_mutating()
+    m.preflight_mutating(need_systemd=True)
     unit = m.unit_name(version)
     if policy == "disable":
         backup = Backup(m, "disable")
@@ -3551,11 +5125,23 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
                   + (" && systemctl mask " + unit if mask else ""))
             return None
         backup.save()
-        for action in ("disable", "stop") + (("mask",) if mask else ()):
-            result = m.service(action, unit)
-            if result.returncode != 0 and not m.sandbox \
-                    and m.systemd_running():
-                raise ManagerError(f"systemctl {action} {unit} failed", 4)
+        try:
+            for action in ("disable", "stop") + (("mask",) if mask else ()):
+                result = m.service(action, unit)
+                if result.returncode != 0 and not m.sandbox:
+                    raise ManagerError(
+                        f"systemctl {action} {unit} failed", 4)
+            if not m.sandbox:
+                state = m.service_state(unit)
+                want = "masked" if mask else "disabled"
+                if state["active"] \
+                        or state["unit_file_state"] != want:
+                    raise ManagerError(
+                        f"{unit} state after disable: {state}, "
+                        f"want {want}/inactive", 4)
+        except Exception:
+            restore_backup(m, backup.id)
+            raise
         backup_id = backup.id
         print(m.t("backup_created", id=backup_id))
         print(m.t("info_disabled", version=version))
@@ -3580,16 +5166,33 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
             print(f"  remove {prefix} and {unit_path}")
             return None
         backup.save()
-        for action in ("disable", "stop"):
-            result = m.service(action, unit)
-            if result.returncode != 0 and not m.sandbox \
-                    and m.systemd_running():
-                raise ManagerError(f"systemctl {action} {unit} failed", 4)
-        m.remove_system_path(unit_path)
-        if not m.sandbox:
-            m.run(["systemctl", "daemon-reload"], privileged=True,
-                  check=False)
-        m.remove_system_path(prefix)
+        try:
+            for action in ("disable", "stop"):
+                result = m.service(action, unit)
+                if result.returncode != 0 and not m.sandbox:
+                    raise ManagerError(
+                        f"systemctl {action} {unit} failed", 4)
+            m.remove_system_path(unit_path)
+            if not m.sandbox:
+                result = m.run(["systemctl", "daemon-reload"],
+                               privileged=True, check=False,
+                               capture=True)
+                if result.returncode != 0:
+                    raise ManagerError(
+                        "systemctl daemon-reload failed", 4)
+            m.remove_system_path(prefix)
+            if prefix.exists() or prefix.is_symlink():
+                raise ManagerError(f"Prefix still exists: {prefix}", 4)
+            if not m.sandbox:
+                state = m.service_state(unit)
+                if state["active"] \
+                        or state["load_state"] != "not-found":
+                    raise ManagerError(
+                        f"{unit} still loaded/active after remove: "
+                        f"{state}", 4)
+        except Exception:
+            restore_backup(m, backup.id)
+            raise
         backup_id = backup.id
         print(m.t("info_removed", version=version, id=backup_id))
         m.log("remove", version)
@@ -3617,21 +5220,55 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
     if not allow_apt_remove:
         raise ManagerError(m.t("err_apt_remove_needs_flag"), 3)
     config_dir = m.p(f"/etc/php/{branch}")
-    backup.snapshot(config_dir)
-    backup.record_apt_removed(simulated)
-    backup.save()  # manifest with exact pins exists before removal
-    for action in ("disable", "stop"):
-        result = m.service(action, unit)
-        if result.returncode != 0 and not m.sandbox and m.systemd_running():
-            raise ManagerError(f"systemctl {action} {unit} failed", 4)
     socket_unit = f"php{branch}-fpm.socket"
-    m.service("disable", socket_unit)
-    m.service("stop", socket_unit)
-    m.run(["apt-get", "remove", "-y", "--"]
-          + [pkg["name"] for pkg in simulated],
-          privileged=True,
-          env=_build_env("/tmp"))
-    backup_id = backup.id
+    backup.snapshot_service(socket_unit)
+    backup.snapshot(config_dir)
+    scope = [pkg["name"] for pkg in simulated]
+    artifacts = _download_apt_artifacts(m, backup, simulated)
+    backup.snapshot_apt_state(scope, artifacts=artifacts)
+    backup.record_apt_removed(simulated)
+    backup_id = backup.save()  # exact state + .deb cache before removal
+    pre = Backup(m, "pre-rollback")
+    pre.snapshot_service(unit)
+    pre.snapshot_service(socket_unit)
+    pre.snapshot(config_dir)
+    pre.snapshot_apt_state(scope)
+    pre_id = pre.save()
+
+    def perform():
+        for svc in (unit, socket_unit):
+            # Ubuntu ships no php<branch>-fpm.socket unit; a
+            # not-found unit is already inactive, not a failure.
+            if not m.sandbox \
+                    and m.service_state(svc)["load_state"] == "not-found":
+                continue
+            for action in ("disable", "stop"):
+                result = m.service(action, svc)
+                if result.returncode != 0 and not m.sandbox:
+                    raise ManagerError(
+                        f"systemctl {action} {svc} failed", 4)
+        result = _apt_run(m, ["remove", "--"] + scope)
+        if result.returncode != 0:
+            raise ManagerError(
+                "apt remove failed: " + (result.stderr or "")[-500:], 4)
+
+    def verify():
+        failures = []
+        after = {pkg["name"]: pkg
+                 for pkg in apt_state_snapshot(m, scope)}
+        for name in scope:
+            if after[name]["state"] == "installed":
+                failures.append(f"package {name} still installed")
+        for svc in (unit, socket_unit):
+            state = m.service_state(svc)
+            if state["active"]:
+                failures.append(f"{svc} still active after remove")
+        return failures
+
+    if m.sandbox:
+        perform()
+    else:
+        _run_apt_transaction(m, backup_id, pre_id, perform, verify)
     print(m.t("info_removed", version=version, id=backup_id))
     m.log("remove-apt", version)
     return backup_id
@@ -3666,10 +5303,17 @@ def health(m):
                 report["ok"] = report["ok"] and ok
             socket = Path(m.socket_path(row["version"]))
             if m.systemd_running():
-                ok = socket.exists()
+                unit = m.unit_name(row["version"])
+                state = m.service_state(unit)
+                failures = verify_fpm_sockets(m, unit) \
+                    if state["active"] else [
+                        f"{unit} not active "
+                        f"({state['active_state']})"]
+                ok = not failures
                 report["checks"].append(
-                    {"name": f"php {row['version']} socket", "ok": ok,
-                     "detail": str(socket)})
+                    {"name": f"php {row['version']} FPM runtime",
+                     "ok": ok,
+                     "detail": "; ".join(failures) or str(socket)})
                 report["ok"] = report["ok"] and ok
     if m.nginx_present() and not m.sandbox:
         result = m.run(["nginx", "-t"], check=False, capture=True)
@@ -3677,6 +5321,13 @@ def health(m):
         report["checks"].append({"name": "nginx -t", "ok": ok,
                                  "detail": (result.stderr or "")[-300:]})
         report["ok"] = report["ok"] and ok
+        if m.systemd_running():
+            state = m.service_state("nginx.service")
+            ok = bool(state["active"])
+            report["checks"].append(
+                {"name": "nginx runtime", "ok": ok,
+                 "detail": state["active_state"]})
+            report["ok"] = report["ok"] and ok
     return report
 
 
@@ -3973,6 +5624,7 @@ def main(argv=None):
         and getattr(args, "action", None) in ("enable", "disable", "pecl"))
     try:
         if (mutating or args.command is None) and not args.dry_run:
+            m.require_root_for_mutation()
             m.acquire_lock()
         if args.command is None:
             m.preflight_mutating()
@@ -4077,6 +5729,18 @@ def main(argv=None):
                 if target.exists():
                     backup.snapshot(target)
             backup.snapshot_alternatives()
+            if not m.sandbox and not m.dry_run:
+                backup.snapshot_service("nginx.service")
+                for row in m.installed():
+                    if row["verified"]:
+                        backup.snapshot_service(m.unit_name(row["version"]))
+                scope = sorted({
+                    pkg["name"] for branch in {
+                        branch_of(row["version"])
+                        for row in m.installed() if row["verified"]}
+                    for pkg in apt_php_packages(m, branch)})
+                if scope:
+                    backup.snapshot_apt_state(scope)
             backup_id = backup.save()
             print(json.dumps({"id": backup_id}) if args.json
                   else m.t("backup_created", id=backup_id))

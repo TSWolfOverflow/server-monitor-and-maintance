@@ -6,7 +6,7 @@ extensions/PECL, security/performance tuning, inventory, discovery
 cache, managed-hosting detection, APT retire, backup/rollback) và các
 wrapper shell. Không mở rộng tính năng ngoài V1, không production.
 
-Base remote `main`: `a6bbb437963ce38b164c5dc26efa49178559bee8` (SEC-001..008), tiếp nối từ `f43f00fcaf38858eaf8b039e1443db5b726826a7` (SEC-009..014).
+Base remote `main`: `a6bbb437963ce38b164c5dc26efa49178559bee8` (SEC-001..008), tiếp nối từ `f43f00fcaf38858eaf8b039e1443db5b726826a7` (SEC-009..014) và `bfbd40ae4b68232126d424ed98b5459378d495c6` (SEC-015..018). Báo cáo này gắn với cây code đã kiểm thử của vòng SEC-015..018; SHA remote sau push được ghi trong báo cáo bàn giao và đối chiếu read-back HEAD (snapshot push tạo commit remote khác commit local đã test).
 
 ## Kết quả theo SEC
 
@@ -26,7 +26,11 @@ Base remote `main`: `a6bbb437963ce38b164c5dc26efa49178559bee8` (SEC-001..008), t
 | SEC-011 | Đã sửa | Manifest schema 3: `operation` khớp backup ID, `transaction_id`, `host_id` (hash machine-id), HMAC-SHA256 integrity bằng key root-only trong state dir. Entry trùng path/service/alternatives/apt bị chặn; `resource` scope phải khớp path; backup dir/manifest không group/other access. Schema 2 cũ chỉ nhận với `--allow-legacy-backup`. |
 | SEC-012 | Đã sửa | PECL: metadata REST pecl.php.net (name/version/size), pin SHA-256 tùy chọn `--sha256`, verify MD5 từng file theo `package.xml`, tải verified + size cap, giải nén unprivileged (không unpack third-party bằng root), build/stage unprivileged, artifact install một đường duy nhất root/sudo: stage cạnh đích → checksum → atomic rename → checksum kết quả. PHP tarball cũng tải verified + giải nén unprivileged. |
 | SEC-013 | Đã sửa | `require_space_many` cộng dồn mọi nhu cầu đồng thời theo `st_dev` (build + stage + prefix + backup + rollback staging + pre-rollback) rồi mới fail-closed. Chọn filesystem build đủ chỗ (`/var/tmp` tmpfs nhỏ → `/var/lib/php-manager-build`). |
-| SEC-014 | Đã sửa | `write_all` xử lý partial write mọi đường ghi; copy verified fsync + checksum đích sau copy (download, backup, restore stage, PECL artifact, secure_copy_tree từng file); write_system_file verify bytes trước atomic replace, sudo path install-temp → checksum → rename → checksum; fsync thư mục sau rename/manifest/journal. |
+| SEC-014 | Đã sửa | `write_all` xử lý partial write mọi đường ghi; copy verified fsync + checksum đích sau copy (download, backup, restore stage, PECL artifact, secure_copy_tree từng file); write_system_file verify bytes trước atomic replace, install-temp → checksum → rename → checksum; fsync thư mục sau rename/manifest/journal. |
+| SEC-015 | Đã sửa (giới hạn chế độ) | Đồng nhất root/sudo bằng một đường euid-0 duy nhất: mutation yêu cầu root hoặc `sudo php-manager ...` toàn process (build hạ xuống `SUDO_USER`/`nobody`). Non-root tự sudo từng lệnh bị **vô hiệu hóa** (chỉ còn read-only + `--dry-run`) vì không bảo đảm được atomic/secure tree install. Bỏ hẳn `cp -a` privileged từ staging build-user-mutable và fallback `cp -a` khi backup; prefix luôn qua `secure_copy_tree` fd-relative + re-scan; bỏ `chown -R` (fd-relative no-follow); ghi marker/php.ini vào stage bằng fd/`O_EXCL|O_NOFOLLOW`; work parent root-owned 0711; `remove_system_path` chỉ còn namespace quản lý + tên transaction/tmp chính xác. |
+| SEC-016 | Đã sửa | Journal schema exact-key + HMAC-SHA256 domain-separated (key root-only dùng chung manifest), validate transaction/recovery ID, backup/pre-rollback ID, host, phase, pid, thời gian; journal không lưu stage/trash path — recovery chỉ suy ra đúng hai tên sibling từ manifest đã validate + transaction ID; symlink/dangling symlink/legacy unsigned bị từ chối và chặn mutation; ghi atomic tmp duy nhất 0600 + fsync; recovery transaction ID được journal trước khi recovery để kill giữa recovery vẫn cleanup đúng cả hai transaction. |
+| SEC-017 | Đã sửa | Không còn đường warning cho lỗi runtime khi recovery: journal/trash chỉ xóa sau khi file, APT state, daemon-reload, service (load/unit-file/active/sub-state chính xác qua `systemctl show`, gồm masked/not-found/static/enabled-runtime), FPM socket owner/group/mode theo pool config, Nginx test/reload/start/stop theo trạng thái đích, Supervisor và alternatives (target/mode/priority) đều verify. Systemd không xác minh được trên host thật thì fail-closed, giữ journal. Sibling false-success ở setup-fpm/restart-fpm/switch-worker/extension-disable/retire/health đã siết. |
+| SEC-018 | Đã sửa | Manifest `apt_state` chính xác: name/arch/version/state (installed/config-files/not-installed)/manual-auto mark/hold/conffile records + `.deb` artifact cache SHA-256 cho retire. Pre-rollback snapshot gồm APT scope mở rộng theo simulation closure; journal phase `apt-pending`; reconcile simulation-trước, chặn thay đổi ngoài scope, `--no-install-recommends`/`--force-confold`/locale cố định, verify sau bằng dpkg/apt-mark + `dpkg --audit`. Scope retire gồm cả metapackage `php-*` gắn đúng branch. `dependencies` chỉ cài package thiếu, simulation upgrade/remove package đã cài bị từ chối. Kill sau commit APT: journal `transaction_kind=apt` chỉ cleanup, không verify ngược trạng thái trước giao dịch. |
 
 ## Phát hiện mới đã sửa (SEC-001..008)
 
@@ -115,19 +119,83 @@ Base remote `main`: `a6bbb437963ce38b164c5dc26efa49178559bee8` (SEC-001..008), t
   tương thích header PHP 8.6.1 (`php_smart_string.h`/`zval_dtor`);
   tool báo lỗi, không cài artifact hỏng. Đây là giới hạn upstream.
 
+## Phát hiện mới đã sửa (SEC-015..018)
+
+- Metapackage `php-cli`/`php-fpm`/... của Ubuntu khiến retire APT
+  không chạy được (simulation gỡ ngoài tập branch); nay chúng thuộc
+  scope chính xác khi version gắn branch và Depends vào package
+  branch, được backup/cache `.deb`/rollback như package branch.
+  `php-common` branch-independent vẫn ngoài scope.
+- Tên `.deb` cache chứa epoch encode `%3a` bị validator artifact từ
+  chối; regex đã cho phép `%` (vẫn cấm slash/`..`).
+- Ubuntu không có unit `php<branch>-fpm.socket`; retire nay bỏ qua
+  unit not-found thay vì fail, vẫn verify inactive.
+- Work parent `/var/lib/php-manager-build` mới tạo dưới umask 027
+  thành 0750 và bị chính check group-writable từ chối; nay normalize
+  0711 trước verify (vẫn từ chối symlink/non-root-owned).
+- Socket FPM không khai `listen.owner/group` mặc định theo pool
+  user/group, không phải luôn www-data.
+- Backup ID trùng khi hai backup cùng giây/cùng process: thêm hậu tố
+  ngẫu nhiên, giữ nguyên format.
+- `libapache2-mod-php<branch>` trong manifest apt bị validator cũ từ
+  chối khi rollback chính backup do tool tạo; đã sửa.
+
+## Bằng chứng kiểm thử (SEC-015..018, nghiệm thu SEC-001..018)
+
+- `python3 -m unittest discover -s tests` — **69 tests OK** (48 cũ +
+  21 mới: non-root refusal mọi đường mutation, không còn `cp -a`/
+  `chown -R`, journal tamper từng field/legacy/dangling symlink,
+  cleanup chỉ exact derived artifact, committed rollback/APT journal,
+  exact service-state verify, FPM socket owner/mode + pool defaults,
+  apt_state validation/libapache/duplicate/epoch artifact,
+  metapackage scope, reconcile absent/outside-scope/mark-hold,
+  partial APT failure).
+- `bash tests/integration-sandbox.sh` — PASS.
+- Host thật Ubuntu 24.04.5 cô lập dựng lại từ đầu trong vòng này:
+  Nginx 1.24 + APT PHP 8.3.6 (kèm metapackage `php-*`), 3 pool
+  pool-a 999:993/pool-b 997:992/www-data + 3 site, worker systemd;
+  build thật PHP 8.6.1 từ php.net bằng chính tool (secure copy
+  prefix, tune, FPM ready).
+- Regression `tests/integration-security.sh` trên cây code mới:
+  **11/11 PASS** (consumer custom socket, pool migration giữ UID/GID,
+  metadata/ACL rollback, failure injection, dry-run invariance,
+  PECL apcu pin SHA-256 + pin sai bị từ chối, health).
+- `tests/integration-security2.sh`: **11/11 PASS** — baseline
+  multi-pool/socket/health; non-root mutation bị từ chối, sudo-mode
+  (euid 0 + `SUDO_USER`, build user = SUDO_USER) mutation verified;
+  dry-run invariance gồm package state + journal absence; malicious
+  unsigned journal bị từ chối, sentinel nguyên vẹn; Nginx fail trong
+  rollback + auto-recovery giữ journal, `recover` verify rồi mới xóa;
+  SIGKILL giữa rollback (sau swap) journaled, recover khôi phục
+  pre-state; SIGKILL trong APT transaction recover đúng exact
+  package state; bogus exact version bị từ chối, state không đổi;
+  retire APT PHP 8.3.6 dưới journal (23 package gồm metapackage,
+  `.deb` cache) site vẫn chạy PHP mới; rollback khôi phục **exact
+  APT state 23 package** (version/arch/state/mark/hold/conffiles)
+  + old FPM runtime; restart persistence: unit enabled, 3 pool site,
+  worker, health, không journal tồn đọng.
+
 ## NOT_RUN / giới hạn còn lại
 
-- Kill -9 đúng giữa swap trên host thật: journal recovery đã chứng
-  minh bằng journal thật còn lại sau lỗi + unit test mô phỏng kill;
-  kill ngẫu nhiên theo thời gian là NOT_RUN.
-- Non-root invoker (sudo từng lệnh) cho install prefix: copy privileged
-  của cây đã validate + checksum binary sau copy, không có bảo đảm
-  fd-relative như root; root là đường được hỗ trợ cho SEC-006 đầy đủ.
-  Sudo artifact/write path đã có unit test verified; sudo end-to-end
-  trên host thật là NOT_RUN.
+- Reboot thật: NOT_RUN. Chỉ chứng minh enabled-unit + restart
+  service persistence trên host cô lập.
+- Binary `sudo` nâng quyền thật: NOT_RUN trong container này
+  (NoNewPrivileges khiến sudo tự từ chối, đã kiểm chứng). Đường
+  euid-0 + `SUDO_USER` mà sudo tạo ra đã test end-to-end; sudo
+  install/PECL/rollback/recover riêng lẻ chưa chạy qua binary sudo.
+- SIGKILL ngẫu nhiên theo thời gian, kill giữa dpkg configure,
+  kill giữa staging/recovery: NOT_RUN. Đã test SIGKILL xác định
+  sau swap rollback và sau APT install trong transaction journaled.
+- Package failure thật dạng maintainer-script fail/dependency
+  conflict/version bị rút khỏi archive: NOT_RUN (đã test bogus
+  version simulation-refusal + SIGKILL + exact rollback từ `.deb`
+  cache). Recovery ngoài retire vẫn có thể phụ thuộc archive cho
+  exact pin; conffile content ngoài cây config đã snapshot và
+  side-effect maintainer script ngoài scope không chứng minh exact;
+  `apt-get update` không rollback được.
 - PECL không pin SHA-256: trust anchor là TLS pecl.php.net + size
   metadata + package.xml MD5 (PECL REST không công bố tarball hash);
   muốn mạnh hơn phải pin `--sha256`.
 - GPG verify vẫn tùy chọn theo keyring người dùng cung cấp (như V1).
-- Reboot, managed hosting thật, nhánh/OS/web server khác, full
+- Managed hosting thật, production, nhánh/OS/web server khác, full
   `make test`, benchmark: NOT_RUN như V1.

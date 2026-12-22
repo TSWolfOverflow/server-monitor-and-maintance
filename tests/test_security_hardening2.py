@@ -125,10 +125,16 @@ class RollbackRecoveryTest(unittest.TestCase):
         # Simulate a process killed after the swap: file already holds
         # the rolled-back content, journal left behind.
         fx.site.write_text("original\n")
+        import uuid
+        from datetime import datetime, timezone
         fx.m.write_journal({
+            "schema": 1, "kind": "rollback-journal",
+            "transaction_id": uuid.uuid4().hex,
+            "recovery_transaction_id": None,
             "backup_id": backup_id, "pre_rollback_id": pre_id,
             "host_id": pm.host_identity(fx.m), "phase": "swapped",
-            "pid": 999999, "records": []})
+            "pid": 999999,
+            "created_at": datetime.now(timezone.utc).isoformat()})
         with self.assertRaises(pm.ManagerError):
             fx.m.preflight_mutating()
         pm.recover_transaction(fx.m)
@@ -256,24 +262,22 @@ class PeclSupplyChainTest(unittest.TestCase):
         with self.assertRaises(pm.ManagerError):
             pm._verify_pecl_package_xml(source2, "igbinary", "3.2.16")
 
-    def test_install_artifact_sudo_path_verified(self):
+    def test_install_artifact_root_path_verified(self):
+        # SEC-015: whole-process sudo == root path; per-command
+        # sudo (non-root invoker) is refused.
         fx = Fixture(self)
-        fx.m.sandbox = False
         source = fx.root / "ext.so"
         source.write_bytes(b"\x7fELF-fake")
         target = fx.root / "lib/ext.so"
         target.parent.mkdir(parents=True)
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
-
-        def fake_run(cmd, privileged=False, check=True, capture=False,
-                     **kw):
-            return subprocess.run(cmd, capture_output=capture, text=True)
-
-        with mock.patch.object(pm.os, "geteuid", return_value=1000), \
-                mock.patch.object(fx.m, "run", side_effect=fake_run):
-            pm.install_artifact(fx.m, source, target, digest)
+        pm.install_artifact(fx.m, source, target, digest)
         self.assertEqual(target.read_bytes(), b"\x7fELF-fake")
         self.assertEqual(oct(target.stat().st_mode & 0o777), "0o755")
+        real = pm.Manager(root="/", lang="en")
+        with mock.patch.object(pm.os, "geteuid", return_value=1000):
+            with self.assertRaises(pm.ManagerError):
+                pm.install_artifact(real, source, target, digest)
 
 
 if __name__ == "__main__":

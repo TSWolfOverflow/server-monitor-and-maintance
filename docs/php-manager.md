@@ -12,9 +12,15 @@ python3 scripts/ubuntu-nginx/php-manager.py --lang vi   # console tieng Viet kho
 python3 scripts/ubuntu-nginx/php-manager.py --lang en   # English console
 ```
 
-Run it as a normal sudo-capable user, or as root. Do not use it on
-managed hosting / control panels (cPanel, Plesk, DirectAdmin, Hestia,
-aaPanel, CyberCP): the tool detects them and stops.
+Mutating commands must run as root, or as one whole process under
+sudo: `sudo python3 scripts/ubuntu-nginx/php-manager.py ...` (the
+build still drops to `SUDO_USER`). A non-root process escalating per
+command is refused: state/backup/staging ownership would differ from
+the root path, and privileged copies would read build-user-mutable
+trees. Read-only commands and `--dry-run` work unprivileged. Do not
+use it on managed hosting / control panels (cPanel, Plesk,
+DirectAdmin, Hestia, aaPanel, CyberCP): the tool detects them and
+stops.
 
 ## Cach hoat dong / How it works
 
@@ -37,8 +43,13 @@ aaPanel, CyberCP): the tool detects them and stops.
   metadata, service and alternatives state, host + HMAC integrity
   binding). A failed rollback automatically restores the exact
   pre-rollback state; if the process is killed mid-rollback, run
-  `recover` before any other mutation. Pre-schema-3 backups need
-  `--allow-legacy-backup`.
+  `recover` before any other mutation. The transaction journal is
+  HMAC-authenticated and stores no file paths: recovery derives the
+  only deletable stage/trash names from the validated manifest plus
+  transaction IDs, and the journal is cleared only after files, APT
+  package state, daemon-reload, FPM/Nginx/worker runtime and sockets
+  verify. Unsigned legacy journals are rejected. Pre-schema-3
+  backups need `--allow-legacy-backup`.
 
 ## Lenh chinh / Main commands
 
@@ -90,7 +101,16 @@ Version numbers above are examples only; use `discover` for current ones.
    only works when no consumer references it anymore; `remove` needs a
    typed confirmation, backs up config first, and for APT PHP simulates
    the removal and refuses if non-PHP packages would be removed.
+   The exact scope includes the branch packages plus Ubuntu's
+   unversioned `php-*` metapackages bound to that branch; exact
+   `.deb` artifacts are cached in the backup (SHA-256 recorded)
+   before removal, and package version/arch/state/manual-auto
+   mark/hold/conffiles are snapshotted so rollback restores the
+   exact APT state even if the archive no longer carries it.
    APT removal is `apt-get remove`, never purge, so config remains.
+   `dependencies` likewise only installs missing packages: a
+   simulation that would upgrade/remove installed packages is
+   refused for the operator to handle manually.
 8. If anything fails: `rollback <backup-id> --confirm ROLLBACK-<id>`.
 
 ## Bao mat / hieu nang / Security & performance profile

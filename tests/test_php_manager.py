@@ -289,8 +289,11 @@ class TuneExtensionTest(unittest.TestCase):
             pm.set_extension(m, "8.5.1", "redis", True)
         conf = root / "opt/php-8.5.1/etc/conf.d/20-curl.ini"
         conf.write_text("extension=curl.so\n")
-        pm.set_extension(m, "8.5.1", "curl", False)
-        self.assertFalse(conf.exists())
+        # SEC-017: curl stays loaded in the fixture (built-in), so
+        # disable must fail loudly and roll back, not report success.
+        with self.assertRaises(pm.ManagerError):
+            pm.set_extension(m, "8.5.1", "curl", False)
+        self.assertTrue(conf.exists())
 
 
 class SafetyTest(unittest.TestCase):

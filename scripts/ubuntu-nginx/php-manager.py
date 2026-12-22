@@ -9,11 +9,14 @@ explicit, checks consumers and extension parity, backs up first and
 rolls back on failure.
 """
 import argparse
+import base64
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -22,6 +25,8 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -264,6 +269,270 @@ def require_space(path, needed, label):
     return free
 
 
+def fsync_dir(path):
+    """SEC-014: persist a rename/create in its parent directory."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def write_all(fd, data):
+    """SEC-014: os.write may write partially; loop until done/EOF error."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
+def copy_stream_verified(source, destination, expected_sha256=None,
+                         max_size=None):
+    """Copy a stream/file with partial-write handling, fsync and a
+    post-copy checksum of the destination (SEC-014). Returns
+    (size, sha256). ``source`` is a path or a binary file object."""
+    digest = hashlib.sha256()
+    total = 0
+    close_source = False
+    if isinstance(source, (str, Path)):
+        source = open(source, "rb")
+        close_source = True
+    destination = Path(destination)
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if max_size is not None and total > max_size:
+                    raise ManagerError(
+                        f"Download exceeds size cap ({max_size} bytes)", 5)
+                digest.update(chunk)
+                write_all(out.fileno(), chunk)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    finally:
+        if close_source:
+            source.close()
+    actual = file_digest(destination)
+    if actual != digest.hexdigest():
+        destination.unlink(missing_ok=True)
+        raise ManagerError(
+            "Checksum mismatch after secure copy (partial/corrupt write)", 4)
+    if expected_sha256 and actual != expected_sha256.lower():
+        destination.unlink(missing_ok=True)
+        raise ManagerError("Checksum mismatch against expected SHA-256", 4)
+    fsync_dir(destination.parent)
+    return total, actual
+
+
+def _space_probe(path):
+    probe = Path(path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    return probe
+
+
+def require_space_many(items):
+    """SEC-013: aggregate every simultaneous need per filesystem/device
+    (build + stage + backup + rollback can coexist on one device), then
+    fail closed before mutation. Items: (path, bytes, label)."""
+    by_device = {}
+    for path, needed, label in items:
+        if not needed:
+            continue
+        probe = _space_probe(path)
+        device = probe.stat().st_dev
+        slot = by_device.setdefault(
+            device, {"probe": probe, "needed": 0, "labels": []})
+        slot["needed"] += int(needed)
+        slot["labels"].append(label)
+    reserve = 64 * 1024 * 1024
+    for slot in by_device.values():
+        free = shutil.disk_usage(slot["probe"]).free
+        if free < slot["needed"] + reserve:
+            raise ManagerError(
+                "Insufficient disk space for "
+                + ", ".join(slot["labels"])
+                + f": need {(slot['needed'] + reserve) / 1024 ** 3:.2f} "
+                f"GiB free on {slot['probe']}, have "
+                f"{free / 1024 ** 3:.2f} GiB", 3)
+    return by_device
+
+
+def capture_metadata(path):
+    """SEC-009: UID/GID, mode, mtime and xattrs (incl. POSIX ACLs,
+    stored as system.posix_acl_* xattrs) for one node."""
+    info = Path(path).lstat()
+    xattrs = {}
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            value = os.getxattr(path, name, follow_symlinks=False)
+        except OSError:
+            continue
+        xattrs[name] = base64.b64encode(value).decode("ascii")
+    return {"mode": oct(stat.S_IMODE(info.st_mode)), "uid": info.st_uid,
+            "gid": info.st_gid, "mtime_ns": info.st_mtime_ns,
+            "xattrs": xattrs}
+
+
+def capture_tree_metadata(root):
+    """SEC-009: metadata for every node of a tree, keyed by relative
+    path ('.' is the root)."""
+    root = Path(root)
+    nodes = {}
+
+    def record(path, rel):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            kind = "symlink"
+        elif stat.S_ISDIR(info.st_mode):
+            kind = "dir"
+        elif stat.S_ISREG(info.st_mode):
+            kind = "file"
+        else:
+            raise ManagerError(f"Special file not allowed: {path}", 4)
+        node = {"type": kind, **capture_metadata(path)}
+        if kind == "symlink":
+            node["target"] = os.readlink(path)
+        nodes[rel] = node
+        if kind == "dir":
+            for child in sorted(path.iterdir()):
+                record(child, child.name if rel == "."
+                       else f"{rel}/{child.name}")
+
+    record(root, ".")
+    return nodes
+
+
+def apply_metadata(path, meta, manager=None):
+    """SEC-009: restore ownership, xattrs/ACLs, mode and mtime.
+    Ownership is applied first (chown clears setuid bits; setuid modes
+    are rejected earlier), xattrs before mode (ACL mask interacts with
+    group mode bits), mtime last."""
+    path = Path(path)
+    is_link = path.is_symlink()
+    if os.geteuid() == 0 or (manager is not None and manager.sandbox
+                             and os.geteuid() == 0):
+        os.chown(path, meta["uid"], meta["gid"], follow_symlinks=False)
+    elif meta["uid"] != os.geteuid():
+        raise ManagerError(
+            f"Cannot restore ownership {meta['uid']}:{meta['gid']} "
+            f"for {path} without root; refusing to lose metadata", 4)
+    elif not is_link:
+        try:
+            os.chown(path, -1, meta["gid"])
+        except OSError:
+            pass
+    for name, encoded in sorted((meta.get("xattrs") or {}).items()):
+        try:
+            os.setxattr(path, name, base64.b64decode(encoded),
+                        follow_symlinks=False)
+        except OSError as exc:
+            raise ManagerError(
+                f"Cannot restore xattr {name} on {path}: {exc}", 4)
+    if not is_link:
+        os.chmod(path, int(meta["mode"], 8))
+    os.utime(path, ns=(meta["mtime_ns"], meta["mtime_ns"]),
+             follow_symlinks=False)
+
+
+def apply_tree_metadata(root, nodes, manager=None):
+    """Apply captured tree metadata children-first so directory mtimes
+    are not disturbed by later child changes."""
+    root = Path(root)
+    for rel in sorted(nodes, key=lambda r: r.count("/"), reverse=True):
+        target = root if rel == "." else root / rel
+        apply_metadata(target, nodes[rel], manager)
+
+
+def host_identity(manager):
+    """SEC-011: stable per-host identity for manifest binding. The
+    machine-id itself never leaves the host; only its hash is stored."""
+    for candidate in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            value = manager.p(candidate).read_text().strip()
+        except OSError:
+            continue
+        if value:
+            return hashlib.sha256(
+                ("php-manager:" + value).encode()).hexdigest()
+    return hashlib.sha256(
+        ("php-manager-root:" + str(manager.root)).encode()).hexdigest()
+
+
+def _manifest_key(manager, create=False):
+    """SEC-011: HMAC key for manifest integrity, root-only state."""
+    key_path = manager.state_dir / ".manifest-key"
+    if key_path.is_symlink():
+        raise ManagerError("Refusing symlinked manifest key", 4)
+    if key_path.exists():
+        info = key_path.lstat()
+        if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o077:
+            raise ManagerError("Manifest key has unsafe owner/mode", 4)
+        return bytes.fromhex(key_path.read_text().strip())
+    if not create:
+        return None
+    manager.ensure_state_dirs()
+    key = secrets.token_bytes(32)
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(key.hex() + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    fsync_dir(manager.state_dir)
+    return key
+
+
+def manifest_integrity(manager, manifest, create_key=False):
+    key = _manifest_key(manager, create=create_key)
+    if key is None:
+        return None
+    body = {k: v for k, v in manifest.items() if k != "integrity"}
+    canonical = json.dumps(body, sort_keys=True,
+                           separators=(",", ":")).encode()
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+
+def resource_of(manager, path):
+    """SEC-011: classify a managed path into its resource scope."""
+    rel = str(path)
+    if manager.sandbox:
+        rel = "/" + str(Path(path).resolve(strict=False).relative_to(
+            Path(manager.root).resolve(strict=False)))
+    for prefix, resource in (
+            ("/etc/nginx", "nginx"), ("/etc/php", "php-config"),
+            ("/etc/supervisor", "supervisor"), ("/etc/cron.d", "cron"),
+            ("/etc/systemd/system", "systemd"), ("/var/www", "website"),
+            ("/opt/php-", "php-prefix")):
+        if rel == prefix or rel.startswith(prefix + "/") \
+                or rel.startswith(prefix):
+            return resource
+    if rel in ("/etc/crontab",):
+        return "cron"
+    if rel == "/usr/local/bin/php":
+        return "cli"
+    return None
+
+
 def is_within(path, root):
     try:
         Path(path).resolve(strict=False).relative_to(
@@ -293,9 +562,11 @@ class Backup:
         self.m = manager
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         self.id = f"{stamp}-{operation}-{os.getpid()}"
+        self.operation = operation
         self.dir = manager.backup_root / self.id
         self.entries = []
         self._seen = set()
+        self._space_items = []  # SEC-013 aggregate per device
 
     def _ensure(self):
         if self.m.dry_run:
@@ -312,40 +583,60 @@ class Backup:
         if str(path) in self._seen:
             return
         self._seen.add(str(path))
-        entry = {"kind": "path", "path": str(path)}
+        entry = {"kind": "path", "path": str(path),
+                 "resource": resource_of(self.m, path)}
         if path.is_symlink():
-            entry.update(type="symlink", target=os.readlink(path))
+            entry.update(type="symlink", target=os.readlink(path),
+                         **capture_metadata(path))
         elif path.is_dir():
-            info = path.lstat()
-            entry.update(type="dir", mode=oct(stat.S_IMODE(info.st_mode)),
-                         uid=info.st_uid, gid=info.st_gid)
+            # SEC-009: full tree metadata before copying.
+            nodes = capture_tree_metadata(path)
+            entry.update(type="dir", nodes=nodes, **capture_metadata(path))
             if not self.m.dry_run:
-                require_space(self.m.backup_root, tree_size(path),
-                              f"backup of {path}")
+                size = tree_size(path)
+                require_space_many(self._space_items + [
+                    (self.m.backup_root, size, f"backup of {path}")])
                 self._ensure()
                 copy = self.dir / "files" / str(len(self.entries))
+                source_digest = tree_digest(path)
                 shutil.copytree(path, copy, symlinks=True)
+                # SEC-014: verify the copied tree byte-for-byte.
+                if tree_digest(copy) != source_digest:
+                    shutil.rmtree(copy, ignore_errors=True)
+                    raise ManagerError(
+                        f"Backup copy checksum mismatch for {path}", 4)
+                self._space_items.append(
+                    (self.m.backup_root, size, f"backup of {path}"))
                 entry.update(copy=str(copy.relative_to(self.dir)),
-                             sha256=tree_digest(copy))
+                             sha256=source_digest)
         elif path.exists():
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode):
                 raise ManagerError(f"Refusing to snapshot special file: {path}", 4)
-            entry.update(type="file", mode=oct(stat.S_IMODE(info.st_mode)),
-                         uid=info.st_uid, gid=info.st_gid)
+            entry.update(type="file", **capture_metadata(path))
             if not self.m.dry_run:
-                require_space(self.m.backup_root, info.st_size,
-                              f"backup of {path}")
+                require_space_many(self._space_items + [
+                    (self.m.backup_root, info.st_size,
+                     f"backup of {path}")])
                 self._ensure()
                 copy = self.dir / "files" / str(len(self.entries))
                 try:
-                    shutil.copy2(path, copy)
+                    # SEC-014: verified copy, checksum after copy.
+                    copy_stream_verified(path, copy,
+                                         expected_sha256=file_digest(path))
                 except PermissionError:
                     self.m.run(["cp", "-a", "--", str(path), str(copy)],
                                privileged=True)
                     self.m.run(["chown", f"{os.getuid()}:{os.getgid()}",
                                 str(copy)], privileged=True)
+                    if file_digest(copy) != file_digest(path):
+                        copy.unlink(missing_ok=True)
+                        raise ManagerError(
+                            f"Backup copy checksum mismatch for {path}", 4)
                 copy.chmod(0o600)
+                self._space_items.append(
+                    (self.m.backup_root, info.st_size,
+                     f"backup of {path}"))
                 entry.update(copy=str(copy.relative_to(self.dir)),
                              sha256=file_digest(copy))
         else:
@@ -373,17 +664,27 @@ class Backup:
         if self.m.dry_run:
             return self.id
         self._ensure()
-        manifest = {"id": self.id, "schema": 2,
+        # SEC-011: schema 3 binds the manifest to this host, this
+        # transaction/operation and an HMAC integrity tag.
+        manifest = {"id": self.id, "schema": 3,
+                    "operation": self.operation,
+                    "transaction_id": uuid.uuid4().hex,
+                    "host_id": host_identity(self.m),
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "root": str(self.m.root), "entries": self.entries}
+        manifest["integrity"] = manifest_integrity(
+            self.m, manifest, create_key=True)
         tmp = self.dir / ".manifest.json.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps(manifest, indent=2) + "\n")
+                write_all(handle.fileno(),
+                          (json.dumps(manifest, indent=2) + "\n").encode())
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self.dir / "manifest.json")
+            fsync_dir(self.dir)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -515,23 +816,59 @@ class Manager:
             fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
                                             prefix=".php-manager-")
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(content)
+                with os.fdopen(fd, "wb") as handle:
+                    write_all(handle.fileno(), content.encode("utf-8"))
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 os.chmod(tmp_name, mode)
+                # SEC-014: verify bytes before the atomic replace.
+                if Path(tmp_name).read_bytes() != content.encode("utf-8"):
+                    raise ManagerError(
+                        f"Partial write detected for {path}", 4)
                 os.replace(tmp_name, path)  # atomic; never follows symlink
+                fsync_dir(path.parent)
             except BaseException:
                 Path(tmp_name).unlink(missing_ok=True)
                 raise
             return
-        with tempfile.NamedTemporaryFile("w", delete=False,
-                                         encoding="utf-8") as tmp:
-            tmp.write(content)
+        # SEC-012: sudo path gets the same verification as root:
+        # install to a temp name beside the target, checksum it, then
+        # rename atomically and checksum the result.
+        with tempfile.NamedTemporaryFile("wb", delete=False) as tmp:
+            write_all(tmp.fileno(), content.encode("utf-8"))
+            tmp.flush()
+            os.fsync(tmp.fileno())
             tmp_path = tmp.name
+        staged = path.parent / f".{path.name}.php-manager-{os.getpid()}"
         try:
+            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
             self.run(["install", "-D", "-m", oct(mode)[2:], tmp_path,
-                      str(path)], privileged=True)
+                      str(staged)], privileged=True)
+            self._verify_privileged_file(staged, digest)
+            self.run(["mv", "--", str(staged), str(path)],
+                     privileged=True)
+            self._verify_privileged_file(path, digest)
+        except BaseException:
+            self.run(["rm", "-f", "--", str(staged)], privileged=True,
+                     check=False, capture=True)
+            raise
         finally:
             os.unlink(tmp_path)
+
+    def _verify_privileged_file(self, path, expected_sha256):
+        """Checksum a root-owned file after a sudo install (SEC-012/014).
+        Reads it directly when possible, else via privileged sha256sum
+        with a fixed argv and strict output parsing."""
+        try:
+            actual = file_digest(path)
+        except OSError:
+            out = self.capture(["sha256sum", "--", str(path)],
+                               privileged=True)
+            match = re.match(r"([a-f0-9]{64})\s", out)
+            actual = match.group(1) if match else None
+        if actual != expected_sha256:
+            raise ManagerError(
+                f"Checksum mismatch after privileged install: {path}", 4)
 
     def remove_system_path(self, path):
         path = Path(path)
@@ -608,6 +945,47 @@ class Manager:
         except OSError:
             pass
 
+    # -- transaction journal (SEC-010 kill recovery) -------------------
+    @property
+    def journal_path(self):
+        return self.state_dir / "rollback-journal.json"
+
+    def write_journal(self, data):
+        if self.dry_run:
+            return
+        self.ensure_state_dirs()
+        tmp = self.state_dir / ".rollback-journal.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            write_all(handle.fileno(),
+                      (json.dumps(data, indent=2) + "\n").encode())
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, self.journal_path)
+        fsync_dir(self.state_dir)
+
+    def read_journal(self):
+        if self.journal_path.is_symlink() or not self.journal_path.exists():
+            return None
+        info = self.journal_path.lstat()
+        if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o077:
+            raise ManagerError("Rollback journal has unsafe owner/mode", 4)
+        try:
+            data = json.loads(self.journal_path.read_text())
+        except ValueError as exc:
+            raise ManagerError(f"Corrupt rollback journal: {exc}", 4)
+        if not isinstance(data, dict) or data.get("host_id") != \
+                host_identity(self):
+            raise ManagerError("Rollback journal is for a different host", 4)
+        return data
+
+    def clear_journal(self):
+        if self.dry_run:
+            return
+        self.journal_path.unlink(missing_ok=True)
+        fsync_dir(self.state_dir)
+
     # -- preflight ------------------------------------------------------
     def os_release(self):
         data = {}
@@ -645,6 +1023,13 @@ class Manager:
     def preflight_mutating(self, need_nginx=False):
         self.check_ubuntu()
         self.check_no_panel()
+        # SEC-010: an unfinished rollback transaction must be recovered
+        # before any new mutation, never silently layered over.
+        if not self.dry_run and self.journal_path.exists() \
+                and not getattr(self, "_recovering", False):
+            raise ManagerError(
+                "Unfinished rollback transaction found; run "
+                "'php-manager recover' before mutating anything", 3)
         if need_nginx and not self.nginx_present():
             raise ManagerError(self.t("err_nginx_missing"), 3)
         if not self.systemd_running():
@@ -842,8 +1227,21 @@ class Manager:
         row = self.find_installed(version)
         if not row:
             raise ManagerError(self.t("err_not_installed", version=version), 3)
-        result = self.run([row["binary"], "-n", "-m"], check=False,
-                          capture=True, timeout=30)
+        # List with the version's own ini scan dir so enabled shared
+        # extensions (PECL) are visible; -n would hide them and make
+        # enable-verification always fail. Env is pinned to the
+        # managed/APT config tree, never inherited PHPRC.
+        env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:"
+               "/usr/bin:/sbin:/bin"}
+        if row["kind"] == "managed":
+            env["PHPRC"] = str(self.prefix(version) / "etc")
+            env["PHP_INI_SCAN_DIR"] = str(
+                self.prefix(version) / "etc" / "conf.d")
+        else:
+            env["PHP_INI_SCAN_DIR"] = str(
+                self.p(f"/etc/php/{branch_of(version)}/cli/conf.d"))
+        result = self.run([row["binary"], "-m"], check=False,
+                          capture=True, timeout=30, env=env)
         if result.returncode != 0 or not result.stdout.strip():
             raise ManagerError(
                 f"Cannot list extensions for PHP {version}", 4)
@@ -885,10 +1283,18 @@ class Manager:
             name = re.search(r"^\[([^\]]+)\]", text, re.M)
             listen = re.search(r"^listen\s*=\s*(\S+)", text, re.M)
             user = re.search(r"^user\s*=\s*(\S+)", text, re.M)
+            # Attribute the pool to its PHP version from the config
+            # path, so custom socket names still map to a consumer.
+            pool_version = None
+            match = re.search(r"/opt/php-(\d+\.\d+\.\d+)/", str(conf)) \
+                or re.search(r"/etc/php/(\d+\.\d+)/", str(conf))
+            if match:
+                pool_version = match.group(1)
             pools.append({"file": str(conf),
                           "name": name.group(1) if name else conf.stem,
                           "listen": listen.group(1) if listen else None,
-                          "user": user.group(1) if user else None})
+                          "user": user.group(1) if user else None,
+                          "version": pool_version})
         return pools
 
     def parse_sites(self):
@@ -974,8 +1380,10 @@ class Manager:
         branch = branch_of(version)
         sockets = {self.socket_path(version)}
         for pool in self.parse_pools():
-            if pool["listen"] and (f"php{branch}" in pool["listen"]
-                                   or f"php-src-{version}" in pool["listen"]):
+            if pool["listen"] and (
+                    pool.get("version") in (version, branch)
+                    or f"php{branch}" in pool["listen"]
+                    or f"php-src-{version}" in pool["listen"]):
                 sockets.add(pool["listen"])
         for site in self.parse_sites():
             for target in site["fastcgi_pass"]:
@@ -1106,11 +1514,40 @@ def php_refs(text):
 # avoided; these are plain functions taking the manager for testability).
 # ---------------------------------------------------------------------------
 
-def _validate_backup(m, backup_id):
-    """SEC-001/003: fully validate a backup before any mutation.
+def _validate_metadata_fields(meta, label):
+    """SEC-009/011: structural validation of captured metadata."""
+    if not isinstance(meta, dict):
+        raise ManagerError(f"Backup metadata invalid: {label}", 4)
+    mode = meta.get("mode")
+    if not isinstance(mode, str) or not re.fullmatch(r"0o[0-7]{3,4}", mode) \
+            or int(mode, 8) & 0o7000:
+        raise ManagerError(f"Backup mode invalid: {label}", 4)
+    for field in ("uid", "gid"):
+        if not isinstance(meta.get(field), int) or meta[field] < 0 \
+                or meta[field] > 2 ** 32 - 1:
+            raise ManagerError(f"Backup ownership invalid: {label}", 4)
+    if not isinstance(meta.get("mtime_ns"), int) or meta["mtime_ns"] < 0:
+        raise ManagerError(f"Backup mtime invalid: {label}", 4)
+    xattrs = meta.get("xattrs") or {}
+    if not isinstance(xattrs, dict) or len(xattrs) > 64:
+        raise ManagerError(f"Backup xattrs invalid: {label}", 4)
+    for name, encoded in xattrs.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) \
+                or name.startswith(("security.", "trusted.")) \
+                or not isinstance(encoded, str) or len(encoded) > 65536:
+            raise ManagerError(f"Backup xattr invalid: {label} {name}", 4)
+        try:
+            base64.b64decode(encoded, validate=True)
+        except ValueError:
+            raise ManagerError(f"Backup xattr encoding invalid: {label}", 4)
+
+
+def _validate_backup(m, backup_id, allow_legacy=False):
+    """SEC-001/003/009/011: fully validate a backup before any mutation.
 
     Returns (backup_dir, manifest, prepared entries). Raises on any
-    schema, containment, ownership, permission or checksum problem.
+    schema, host, integrity, transaction-scope, containment, ownership,
+    permission, metadata or checksum problem.
     """
     if not BACKUP_ID_RE.fullmatch(str(backup_id)):
         raise ManagerError(f"Invalid backup id: {backup_id!r}", 2)
@@ -1125,13 +1562,18 @@ def _validate_backup(m, backup_id):
             info = directory.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid not in trusted_uids:
                 raise ManagerError(f"Untrusted backup directory: {directory}", 4)
+            # SEC-011: backup storage is root/euid-only, no group/other.
+            if info.st_mode & 0o077 and not m.sandbox:
+                raise ManagerError(
+                    f"Backup directory is group/world-accessible: {directory}", 4)
             if info.st_mode & 0o022:
                 raise ManagerError(
                     f"Backup directory is group/world-writable: {directory}", 4)
     manifest_path = backup_dir / "manifest.json"
     info = manifest_path.lstat() if manifest_path.exists() else None
     if info is None or not stat.S_ISREG(info.st_mode) \
-            or info.st_uid not in trusted_uids or info.st_mode & 0o022:
+            or info.st_uid not in trusted_uids or info.st_mode & 0o022 \
+            or (info.st_mode & 0o077 and not m.sandbox):
         raise ManagerError("Untrusted or missing backup manifest", 4)
     if info.st_size > 16 * 1024 * 1024:
         raise ManagerError("Backup manifest too large", 4)
@@ -1143,11 +1585,40 @@ def _validate_backup(m, backup_id):
         raise ManagerError("Backup manifest id mismatch", 4)
     if manifest.get("root") != str(m.root):
         raise ManagerError("Backup was created for a different root", 4)
+    # SEC-011: schema 3 binds host + transaction + HMAC integrity.
+    # Legacy schema-2 manifests need an explicit operator opt-in.
+    schema = manifest.get("schema")
+    if schema == 3:
+        operation = backup_id.split("-", 2)[1] \
+            if backup_id.count("-") >= 2 else None
+        # operation may itself contain '-'; id is stamp-op-pid.
+        operation = "-".join(backup_id.split("-")[1:-1])
+        if manifest.get("operation") != operation:
+            raise ManagerError("Backup operation does not match its id", 4)
+        if not re.fullmatch(r"[a-f0-9]{32}",
+                            str(manifest.get("transaction_id", ""))):
+            raise ManagerError("Backup transaction id invalid", 4)
+        if manifest.get("host_id") != host_identity(m):
+            raise ManagerError(
+                "Backup was created on a different host", 4)
+        expected = manifest_integrity(m, manifest)
+        if expected is None or not hmac.compare_digest(
+                str(manifest.get("integrity", "")), expected):
+            raise ManagerError(
+                "Backup manifest integrity check failed", 4)
+    elif schema == 2 and allow_legacy:
+        pass
+    else:
+        raise ManagerError(
+            f"Unsupported backup schema {schema!r}; legacy backups "
+            "need --allow-legacy-backup", 4)
     entries = manifest.get("entries")
     if not isinstance(entries, list) or len(entries) > 10000:
         raise ManagerError("Backup manifest entries invalid", 4)
     root = Path(m.root).resolve(strict=False)
     prepared = []
+    seen_paths = set()
+    seen_kinds = set()
     for entry in entries:
         if not isinstance(entry, dict):
             raise ManagerError("Backup manifest entry invalid", 4)
@@ -1180,6 +1651,14 @@ def _validate_backup(m, backup_id):
             if rel in ("/etc/passwd", "/etc/shadow", "/etc/sudoers") \
                     or "/.ssh/" in rel:
                 raise ManagerError(f"Backup path forbidden: {raw}", 4)
+            # SEC-011: one entry per resource path, and the recorded
+            # resource scope must match the actual path.
+            if raw in seen_paths:
+                raise ManagerError(f"Duplicate backup path: {raw}", 4)
+            seen_paths.add(raw)
+            if schema == 3 and entry.get("resource") != resource_of(m, path):
+                raise ManagerError(
+                    f"Backup resource scope mismatch: {raw}", 4)
             # A symlinked parent on a real host would redirect the
             # privileged restore; sandbox fixtures legitimately link
             # sites-enabled -> sites-available inside the root.
@@ -1197,6 +1676,8 @@ def _validate_backup(m, backup_id):
                 target = entry.get("target")
                 if not isinstance(target, str) or not target or "\0" in target:
                     raise ManagerError("Backup symlink target invalid", 4)
+                if schema == 3:
+                    _validate_metadata_fields(entry, raw)
                 prepared.append((entry, path, None))
             elif etype in ("file", "dir"):
                 copy_rel = entry.get("copy")
@@ -1232,6 +1713,38 @@ def _validate_backup(m, backup_id):
                     if field in entry and (not isinstance(entry[field], int)
                                            or entry[field] < 0):
                         raise ManagerError("Backup ownership invalid", 4)
+                if schema == 3:
+                    _validate_metadata_fields(entry, raw)
+                    if etype == "dir":
+                        # SEC-009: node metadata must describe exactly
+                        # the copied tree (names/types/symlink targets).
+                        nodes = entry.get("nodes")
+                        if not isinstance(nodes, dict) or not nodes \
+                                or len(nodes) > 200000:
+                            raise ManagerError(
+                                "Backup tree metadata invalid", 4)
+                        actual_nodes = capture_tree_metadata(copy)
+                        if set(nodes) != set(actual_nodes):
+                            raise ManagerError(
+                                "Backup tree metadata does not match "
+                                "the copied tree", 4)
+                        for rel_node, node in nodes.items():
+                            if rel_node != "." and (
+                                    rel_node.startswith("/")
+                                    or ".." in Path(rel_node).parts):
+                                raise ManagerError(
+                                    "Backup tree node path invalid", 4)
+                            _validate_metadata_fields(
+                                node, f"{raw}:{rel_node}")
+                            if node.get("type") != \
+                                    actual_nodes[rel_node]["type"]:
+                                raise ManagerError(
+                                    "Backup tree node type mismatch", 4)
+                            if node.get("type") == "symlink" and \
+                                    node.get("target") != \
+                                    actual_nodes[rel_node].get("target"):
+                                raise ManagerError(
+                                    "Backup tree symlink mismatch", 4)
                 prepared.append((entry, path, copy))
             else:
                 raise ManagerError(f"Unknown backup entry type: {etype!r}", 4)
@@ -1244,17 +1757,27 @@ def _validate_backup(m, backup_id):
             for field in ("active", "enabled", "masked"):
                 if field in entry and entry[field] not in (True, False, None):
                     raise ManagerError("Backup service state invalid", 4)
+            if ("service", unit) in seen_kinds:
+                raise ManagerError(f"Duplicate backup service: {unit}", 4)
+            seen_kinds.add(("service", unit))
             prepared.append((entry, None, None))
         elif kind == "alternatives":
+            if "alternatives" in seen_kinds:
+                raise ManagerError("Duplicate backup alternatives entry", 4)
+            seen_kinds.add("alternatives")
             target = entry.get("target")
             if target is not None:
                 if not isinstance(target, str) or not re.fullmatch(
-                        r"(?:/opt/php-\d+\.\d+\.\d+/bin/php|/usr/bin/php\d+\.\d+)",
+                        r"(?:/opt/php-\d+\.\d+\.\d+/bin/php"
+                        r"|/usr/bin/php(?:\d+\.\d+|\.default))",
                         target.replace(str(m.root), "", 1)
                         if m.sandbox else target):
                     raise ManagerError("Backup alternatives target invalid", 4)
             prepared.append((entry, None, None))
         elif kind == "apt_removed":
+            if "apt_removed" in seen_kinds:
+                raise ManagerError("Duplicate backup apt entry", 4)
+            seen_kinds.add("apt_removed")
             packages = entry.get("packages")
             if not isinstance(packages, list) or len(packages) > 1000:
                 raise ManagerError("Backup apt packages invalid", 4)
@@ -1275,34 +1798,57 @@ def _validate_backup(m, backup_id):
     return backup_dir, manifest, prepared
 
 
-def restore_backup(m, backup_id):
-    """SEC-001/003/007/008: validate everything first, stage beside the
-    destination, swap atomically, keep the replaced data until the whole
-    restore (files + services + nginx + apt) verifies, and never report
-    success when a step failed."""
-    _backup_dir, _manifest, prepared = _validate_backup(m, backup_id)
+def restore_backup(m, backup_id, allow_legacy=False, _inject_failure=None,
+                   _is_recovery=False):
+    """SEC-001/003/007/008/009/010/011/013: validate everything first,
+    snapshot the pre-rollback state, journal the transaction (kill
+    recovery), stage beside destinations, swap atomically, restore
+    full metadata, verify services/nginx/apt, and on any failure after
+    swaps began automatically recover the pre-rollback state. Never
+    report success when a step failed."""
+    _backup_dir, manifest, prepared = _validate_backup(
+        m, backup_id, allow_legacy=allow_legacy)
     if m.dry_run:
         for entry, path, _copy in prepared:
             print(f"  [dry-run] restore {entry.get('kind')} "
                   f"{path or entry.get('unit') or ''}")
         print(m.t("dry_run"))
         return backup_id
-    # Disk space for staging every restored tree (SEC-008).
-    needed = {}
+    # SEC-013: staging + pre-rollback backup aggregated per device.
+    space_items = []
     for entry, path, copy in prepared:
         if copy is not None:
-            probe = path.parent
-            while not probe.exists() and probe.parent != probe:
-                probe = probe.parent
-            needed[probe] = needed.get(probe, 0) + tree_size(copy)
-    for probe, size in needed.items():
-        require_space(probe, size, f"rollback staging on {probe}")
+            space_items.append((path.parent, tree_size(copy),
+                                f"rollback staging for {path}"))
+            space_items.append((m.backup_root, tree_size(copy),
+                                f"pre-rollback backup of {path}"))
+    require_space_many(space_items)
+    # SEC-010: snapshot current state before touching anything, so a
+    # failed rollback can itself be rolled back.
+    pre_id = None
+    if not _is_recovery:
+        pre = Backup(m, "pre-rollback")
+        for entry, path, _copy in prepared:
+            if entry.get("kind") == "path":
+                pre.snapshot(path)
+            elif entry.get("kind") == "service":
+                pre.snapshot_service(entry["unit"])
+            elif entry.get("kind") == "alternatives":
+                pre.snapshot_alternatives()
+        pre_id = pre.save()
+    tx = uuid.uuid4().hex[:12]
+    journal = {"backup_id": backup_id, "pre_rollback_id": pre_id,
+               "host_id": host_identity(m), "phase": "prepared",
+               "pid": os.getpid(), "records": []}
+    if not _is_recovery:
+        m.write_journal(journal)
     touched_nginx = touched_unit = False
-    staged = []   # (path, staged_path_or_None, trash_path_or_None)
+    staged = []   # [path, stage_or_None, trash_or_None, entry]
     failures = []
+    swapped = False
     try:
-        # Phase 1: stage all content beside its destination. Nothing
-        # current is removed yet.
+        # Phase 1: stage all content beside its destination with full
+        # metadata. Nothing current is removed yet.
         for entry, path, copy in reversed(prepared):
             if entry.get("kind") != "path":
                 continue
@@ -1313,24 +1859,45 @@ def restore_backup(m, backup_id):
             stage = None
             if entry["type"] in ("file", "dir"):
                 path.parent.mkdir(parents=True, exist_ok=True)
-                stage = path.parent / f".{path.name}.restore-{os.getpid()}"
+                stage = path.parent / f".{path.name}.restore-{tx}"
                 if stage.exists() or stage.is_symlink():
                     m.remove_system_path(stage)
                 if entry["type"] == "dir":
                     shutil.copytree(copy, stage, symlinks=True)
+                    if tree_digest(stage) != entry["sha256"]:
+                        raise ManagerError(
+                            f"Staged tree checksum mismatch: {path}", 4)
+                    if entry.get("nodes"):
+                        apply_tree_metadata(stage, entry["nodes"], m)
+                    else:
+                        os.chmod(stage, int(entry["mode"], 8))
                 else:
-                    shutil.copy2(copy, stage)
-                os.chmod(stage, int(entry["mode"], 8))
-                if not m.sandbox and os.geteuid() == 0 \
-                        and "uid" in entry:
-                    os.chown(stage, entry["uid"], entry["gid"])
+                    copy_stream_verified(copy, stage,
+                                         expected_sha256=entry["sha256"])
+                    if manifest.get("schema") == 3:
+                        apply_metadata(stage, entry, m)
+                    else:
+                        os.chmod(stage, int(entry["mode"], 8))
+                        if not m.sandbox and os.geteuid() == 0 \
+                                and "uid" in entry:
+                            os.chown(stage, entry["uid"], entry["gid"])
             elif entry["type"] == "symlink":
                 path.parent.mkdir(parents=True, exist_ok=True)
-                stage = path.parent / f".{path.name}.restore-{os.getpid()}"
+                stage = path.parent / f".{path.name}.restore-{tx}"
                 if stage.exists() or stage.is_symlink():
                     m.remove_system_path(stage)
                 stage.symlink_to(entry["target"])
+                if manifest.get("schema") == 3:
+                    apply_metadata(stage, entry, m)
             staged.append([path, stage, None, entry])
+        journal["phase"] = "staged"
+        journal["records"] = [
+            {"path": str(p), "stage": str(s) if s else None,
+             "trash": None} for p, s, _t, _e in staged]
+        if not _is_recovery:
+            m.write_journal(journal)
+        if _inject_failure == "after_stage":
+            raise ManagerError("Injected failure after staging", 4)
         # Phase 2: atomic swaps; replaced data moves to trash, kept
         # until every later phase verifies.
         for record in staged:
@@ -1343,14 +1910,25 @@ def restore_backup(m, backup_id):
                 continue
             trash = None
             if path.exists() or path.is_symlink():
-                trash = path.parent / f".{path.name}.pre-rollback-{os.getpid()}"
+                trash = path.parent / f".{path.name}.pre-rollback-{tx}"
                 if trash.exists() or trash.is_symlink():
                     m.remove_system_path(trash)
                 os.rename(path, trash)
+                fsync_dir(path.parent)
             record[2] = trash
+            swapped = True
             if stage is not None:
                 os.rename(stage, path)
+                fsync_dir(path.parent)
                 record[1] = None
+        journal["phase"] = "swapped"
+        journal["records"] = [
+            {"path": str(p), "stage": str(s) if s else None,
+             "trash": str(t) if t else None} for p, s, t, _e in staged]
+        if not _is_recovery:
+            m.write_journal(journal)
+        if _inject_failure == "after_swap":
+            raise ManagerError("Injected failure after swap", 4)
         # Phase 3: services, alternatives, apt. Collect every failure.
         if touched_unit and not m.sandbox and m.systemd_running():
             result = m.run(["systemctl", "daemon-reload"], privileged=True,
@@ -1360,9 +1938,11 @@ def restore_backup(m, backup_id):
         for entry, _path, _copy in reversed(prepared):
             kind = entry.get("kind")
             try:
+                if _inject_failure == "during_services" \
+                        and kind == "service":
+                    raise ManagerError("Injected failure during services", 4)
                 if kind == "service":
                     unit = entry["unit"]
-                    actions = []
                     if entry.get("masked"):
                         actions = ["mask"]
                     else:
@@ -1382,7 +1962,8 @@ def restore_backup(m, backup_id):
                     if not m.sandbox and m.systemd_running() \
                             and entry.get("active"):
                         if m.service_state(unit).get("active") is not True:
-                            failures.append(f"{unit} is not active after restore")
+                            failures.append(
+                                f"{unit} is not active after restore")
                 elif kind == "alternatives":
                     target = entry.get("target")
                     if target:
@@ -1417,24 +1998,85 @@ def restore_backup(m, backup_id):
             try:
                 m.nginx_test_and_reload()
             except Exception as exc:
-                failures.append(f"nginx: {exc}")
+                if _is_recovery:
+                    # Files/services are back to the pre-rollback
+                    # state; a reload failure here must not strand the
+                    # transaction journal. The original rollback error
+                    # is still reported to the operator.
+                    print(f"Warning: nginx reload failed during "
+                          f"recovery: {exc}")
+                else:
+                    failures.append(f"nginx: {exc}")
         if failures:
             raise ManagerError(
-                "Rollback incomplete; replaced data kept beside the "
-                "destinations as .pre-rollback-* for manual recovery. "
-                "Failures: " + "; ".join(failures), 4)
-    except BaseException:
-        # Remove unswapped stages; trash (pre-rollback data) is kept
-        # whenever a swap already happened so nothing is lost.
+                "Rollback incomplete. Failures: " + "; ".join(failures), 4)
+    except BaseException as exc:
         for _path, stage, _trash, _entry in staged:
             if stage is not None and (stage.exists() or stage.is_symlink()):
                 m.remove_system_path(stage)
+        if swapped and pre_id and not _is_recovery:
+            # SEC-010: recover the exact pre-rollback state.
+            try:
+                restore_backup(m, pre_id, _is_recovery=True)
+            except Exception as recovery_exc:
+                journal["phase"] = "recovery-failed"
+                m.write_journal(journal)
+                raise ManagerError(
+                    f"Rollback failed ({exc}) and pre-rollback recovery "
+                    f"also failed ({recovery_exc}); journal and "
+                    f".pre-rollback-* data kept, run 'php-manager "
+                    f"recover' after fixing the cause", 4) from exc
+            for _path, _stage, trash, _entry in staged:
+                if trash is not None and (trash.exists()
+                                          or trash.is_symlink()):
+                    m.remove_system_path(trash)
+            m.clear_journal()
+            raise ManagerError(
+                f"Rollback failed ({exc}); pre-rollback state "
+                f"({pre_id}) was restored", 4) from exc
+        if not _is_recovery:
+            m.clear_journal()
         raise
     for _path, _stage, trash, _entry in staged:
         if trash is not None and (trash.exists() or trash.is_symlink()):
             m.remove_system_path(trash)
+    if not _is_recovery:
+        m.clear_journal()
     m.log("rollback", backup_id)
     return backup_id
+
+
+def recover_transaction(m):
+    """SEC-010: recover an interrupted (killed) rollback transaction
+    from its journal by restoring the pre-rollback snapshot, then
+    cleaning staged/trash paths recorded in the journal."""
+    journal = m.read_journal()
+    if journal is None:
+        print("No unfinished rollback transaction.")
+        return None
+    pre_id = journal.get("pre_rollback_id")
+    if not pre_id or not BACKUP_ID_RE.fullmatch(str(pre_id)):
+        raise ManagerError("Rollback journal has no valid pre-rollback "
+                           "backup; manual recovery required", 4)
+    m._recovering = True
+    try:
+        restore_backup(m, pre_id, _is_recovery=True)
+    finally:
+        m._recovering = False
+    for record in journal.get("records") or []:
+        for key in ("stage", "trash"):
+            value = record.get(key)
+            if value:
+                path = Path(value)
+                if (path.exists() or path.is_symlink()) \
+                        and is_within(path, m.root):
+                    m.remove_system_path(path)
+    m.clear_journal()
+    m.log("recover", pre_id)
+    print(f"Recovered pre-rollback state {pre_id}; "
+          "transaction journal cleared.")
+    return pre_id
+
 
 def list_backups(m):
     rows = []
@@ -1622,14 +2264,26 @@ def secure_copy_tree(source, destination, allowed_prefix):
                     mode = 0o755 if opened.st_mode & 0o111 else 0o644
                     dst = os.open(target, os.O_WRONLY | os.O_CREAT
                                   | os.O_EXCL | os.O_NOFOLLOW, mode)
+                    digest = hashlib.sha256()
+                    total = 0
                     try:
                         while True:
                             chunk = os.read(src, 1024 * 1024)
                             if not chunk:
                                 break
-                            os.write(dst, chunk)
+                            digest.update(chunk)
+                            total += len(chunk)
+                            # SEC-014: partial writes looped, then fsync.
+                            write_all(dst, chunk)
+                        os.fsync(dst)
                     finally:
                         os.close(dst)
+                    # SEC-014: checksum the artifact after secure copy.
+                    if total != opened.st_size \
+                            or file_digest(target) != digest.hexdigest():
+                        raise ManagerError(
+                            "Checksum mismatch after secure copy: "
+                            + rel + name, 4)
                     os.chmod(target, mode)
                 finally:
                     os.close(src)
@@ -1772,6 +2426,7 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
     for path in (prefix / "etc" / "php-fpm.conf", pool_dir, unit_path):
         backup.snapshot(path)
     backup.snapshot_service(m.unit_name(version))
+    backup.save()  # manifest persisted before mutation (kill safety)
     if m.dry_run:
         print(m.t("dry_run"))
         print(f"  FPM {version}: unit {m.unit_name(version)}, "
@@ -1906,6 +2561,7 @@ def apply_tune(m, version, max_children=None):
         for conf_dir in conf_dirs:
             target = conf_dir / "90-php-manager.ini"
             backup.snapshot(target)
+            backup.save()
             if m.dry_run:
                 print(m.t("dry_run"))
                 print(content)
@@ -1915,6 +2571,7 @@ def apply_tune(m, version, max_children=None):
             for conf in sorted((m.prefix(version) / "etc" / "pool.d")
                                .glob("*.conf")):
                 backup.snapshot(conf)
+                backup.save()
                 text = conf.read_text(encoding="utf-8", errors="replace")
                 text = re.sub(r"^pm\.max_children\s*=.*$",
                               f"pm.max_children = {max_children}",
@@ -1954,6 +2611,26 @@ def apply_tune(m, version, max_children=None):
     return backup_id
 
 
+def choose_work_parent(manager, needed, label):
+    """SEC-013: pick a work filesystem that can actually hold the
+    build/stage tree (e.g. /var/tmp is often a small tmpfs), instead
+    of failing on a fixed path. Falls back to a root-owned 0711
+    directory whose per-build subdirs are chowned to the build user."""
+    if manager.sandbox:
+        return manager.state_dir
+    candidates = [Path("/var/tmp"), Path("/var/lib/php-manager-build")]
+    for candidate in candidates:
+        probe = _space_probe(candidate)
+        if shutil.disk_usage(probe).free >= needed + 64 * 1024 * 1024:
+            if candidate == candidates[1] and not candidate.exists():
+                candidate.mkdir(parents=True, exist_ok=True)
+                candidate.chmod(0o711)
+            return candidate
+    raise ManagerError(
+        f"Insufficient disk space for {label} on every work "
+        f"filesystem ({', '.join(str(c) for c in candidates)})", 3)
+
+
 def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
                 with_nginx=False, gpg_keyring=None, allow_unsupported=False,
                 expected_sha256=None):
@@ -1971,9 +2648,13 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
     opt_parent = prefix.parent
     # SEC-008: build tree + staged tree + installed prefix can coexist;
     # require headroom on both the work and install filesystems.
-    require_space(opt_parent, 2 * 1024 ** 3, "PHP install prefix")
-    require_space("/var/tmp" if not m.sandbox else m.state_dir,
-                  2 * 1024 ** 3, "PHP build tree")
+    # SEC-013: build tree, staged prefix, installed prefix and backup
+    # can coexist; aggregate per filesystem/device before mutation.
+    work_parent = choose_work_parent(m, 2 * 1024 ** 3, "PHP build tree")
+    require_space_many([
+        (opt_parent, 2 * 1024 ** 3, "PHP install prefix"),
+        (work_parent, 2 * 1024 ** 3, "PHP build tree"),
+        (m.backup_root, 256 * 1024 * 1024, "PHP install backup")])
     missing = missing_packages(m, BUILD_PACKAGES)
     if missing and not m.sandbox:
         if install_deps:
@@ -1994,7 +2675,7 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
                                      dir=str(m.state_dir)))
     elif drop:
         work = Path(tempfile.mkdtemp(prefix="php-manager-build-",
-                                     dir="/var/tmp"))
+                                     dir=str(work_parent)))
         shutil.chown(work, user=user)
         work.chmod(0o700)
     else:
@@ -2004,6 +2685,7 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
     backup = Backup(m, "install")
     backup.snapshot(prefix)
     backup.snapshot(m.p(f"/etc/systemd/system/php-src-{version}-fpm.service"))
+    backup.save()  # persisted before download/build/install
     tmp_prefix = prefix.parent / f".php-{version}.tmp-{os.getpid()}"
     try:
         print(m.t("info_downloading", version=version))
@@ -2012,20 +2694,19 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         opener = urllib.request.build_opener(_HttpsOnlyRedirect)
         request = urllib.request.Request(
             url, headers={"User-Agent": "php-manager/1.0"})
-        with opener.open(request, timeout=120) as response, \
-                open(tarball, "wb") as out:
-            shutil.copyfileobj(response, out, 1024 * 1024)
-        if tarball.stat().st_size > 512 * 1024 * 1024:
-            raise ManagerError("PHP tarball too large", 5)
-        if file_digest(tarball) != release["sha256"]:
-            raise ManagerError(m.t("err_sha"), 4)
+        with opener.open(request, timeout=120) as response:
+            # SEC-014: partial-write-safe, size-capped, SHA-256 verified
+            # during and after the copy.
+            copy_stream_verified(response, tarball,
+                                 expected_sha256=release["sha256"],
+                                 max_size=512 * 1024 * 1024)
         if gpg_keyring:
             signature = work / f"php-{version}.tar.xz.asc"
             sig_request = urllib.request.Request(
                 url + ".asc", headers={"User-Agent": "php-manager/1.0"})
-            with opener.open(sig_request, timeout=60) as response, \
-                    open(signature, "wb") as out:
-                shutil.copyfileobj(response, out)
+            with opener.open(sig_request, timeout=60) as response:
+                copy_stream_verified(response, signature,
+                                     max_size=1024 * 1024)
             result = m.run(["gpg", "--no-default-keyring", "--homedir",
                             str(work), "--keyring", gpg_keyring, "--verify",
                             str(signature), str(tarball)],
@@ -2035,8 +2716,11 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         if drop and not m.sandbox:
             shutil.chown(tarball, user=user)
         source_dir = work / f"php-{version}"
-        with tarfile.open(tarball) as archive:
-            archive.extractall(work, filter="data")
+        # SEC-012: never unpack a third-party archive as root.
+        run_as_build_user(
+            m, ["tar", "--no-same-owner", "--no-same-permissions",
+                "-xJf", str(tarball), "-C", str(work)],
+            cwd=work, env=_build_env(work))
         if drop and not m.sandbox:
             m.run(["chown", "-R", f"{user}:", str(work)], privileged=True)
         help_out = m.capture(
@@ -2093,8 +2777,10 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         # filesystem, fix ownership, then rename into place.
         if tmp_prefix.exists() or tmp_prefix.is_symlink():
             m.remove_system_path(tmp_prefix)
-        require_space(opt_parent, tree_size(staged_prefix),
-                      "staged PHP prefix")
+        require_space_many([
+            (opt_parent, tree_size(staged_prefix), "staged PHP prefix"),
+            (m.backup_root, tree_size(staged_prefix),
+             "pre-rollback backup")])
         if m.sandbox or os.geteuid() == 0:
             # SEC-006: fd-relative validated copy, no TOCTOU window
             # between scan_stage and the privileged rename.
@@ -2115,7 +2801,14 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
                   privileged=True)
             m.run(["chown", "-R", "root:root", str(tmp_prefix)],
                   privileged=True)
+            # SEC-012: sudo path verifies the privileged copy too.
+            m._verify_privileged_file(
+                tmp_prefix / "bin" / "php",
+                file_digest(staged_prefix / "bin" / "php"))
             m.run(["mv", str(tmp_prefix), str(prefix)], privileged=True)
+            m._verify_privileged_file(
+                prefix / "bin" / "php",
+                file_digest(staged_prefix / "bin" / "php"))
         actual = m._php_version_of(prefix / "bin" / "php")
         if actual != version:
             raise ManagerError(
@@ -2156,6 +2849,13 @@ def switch_cli(m, version_or_binary, record_backup=True,
         binary = str(version_or_binary)
         match = [r for r in m.installed()
                  if r["verified"] and r["binary"] == binary]
+        if not match and binary == "/usr/bin/php.default" \
+                and m._dpkg_owned(binary):
+            # Ubuntu's php.default alternatives entry resolves to the
+            # dpkg-owned APT binary; accept only that exact resolution.
+            resolved = os.path.realpath(binary)
+            match = [r for r in m.installed()
+                     if r["verified"] and r["binary"] == resolved]
         if not match:
             raise ManagerError(
                 f"Refusing unverified CLI binary: {binary}", 3)
@@ -2169,6 +2869,7 @@ def switch_cli(m, version_or_binary, record_backup=True,
     backup = Backup(m, "switch-cli") if record_backup else None
     if backup:
         backup.snapshot_alternatives()
+        backup.save()
     if m.dry_run:
         print(m.t("dry_run"))
         print(f"  update-alternatives --set php {binary}")
@@ -2262,6 +2963,7 @@ def switch_site(m, site_name, version, pool="www", allow_missing=False,
             "included snippet); refusing to report success", 3)
     backup = Backup(m, "switch-site")
     backup.snapshot(real_file)
+    backup.save()
     if m.dry_run:
         print(m.t("dry_run"))
         print(f"  {real_file}: fastcgi_pass -> unix:{new_socket}")
@@ -2319,6 +3021,7 @@ def create_site(m, name, docroot, port, version):
     root_path = m.p(docroot) if docroot.startswith("/") else Path(docroot)
     index = root_path / "index.php"
     backup.snapshot(index)
+    backup.save()
     vhost = f"""server {{
     listen 127.0.0.1:{port};
     server_name {name};
@@ -2414,6 +3117,7 @@ def switch_worker(m, file_path, version, allow_missing=False):
     unit = path.name if path.suffix == ".service" else None
     if unit:
         backup.snapshot_service(unit)
+    backup.save()
     if m.dry_run:
         print(m.t("dry_run"))
         print(f"  {path}: PHP -> {new_binary}")
@@ -2471,6 +3175,7 @@ def set_extension(m, version, extension, enable):
     conf = m.prefix(version) / "etc" / "conf.d" / f"20-{ext}.ini"
     backup = Backup(m, "extension")
     backup.snapshot(conf)
+    backup.save()
     if m.dry_run:
         print(m.t("dry_run"))
         print(f"  {'enable' if enable else 'disable'} {ext} for {version}")
@@ -2513,7 +3218,87 @@ def set_extension(m, version, extension, enable):
     return backup_id
 
 
-def install_pecl(m, version, extension):
+def _verify_pecl_package_xml(source, name, pin):
+    """SEC-012: verify every file listed in package.xml against its
+    recorded MD5, and the package name/version against the request."""
+    # PECL tarballs put package.xml at the archive root, beside the
+    # <name>-<version>/ source directory.
+    package_xml = Path(source) / "package.xml"
+    if not package_xml.is_file():
+        package_xml = Path(source).parent / "package.xml"
+    if not package_xml.is_file() or package_xml.is_symlink():
+        raise ManagerError("PECL package.xml missing", 5)
+    try:
+        root = ET.parse(package_xml).getroot()
+    except ET.ParseError:
+        raise ManagerError("PECL package.xml invalid", 5)
+    ns = {"p": "http://pear.php.net/dtd/package-2.0"}
+    pkg_name = root.findtext("p:name", namespaces=ns) or \
+        root.findtext("name")
+    pkg_version = root.findtext("p:version/p:release", namespaces=ns) or \
+        root.findtext("version/release")
+    if not pkg_name or pkg_name.lower() != name.lower() \
+            or pkg_version != pin:
+        raise ManagerError("PECL package.xml name/version mismatch", 5)
+    checked = 0
+    for element in root.iter():
+        if not element.tag.endswith("}file") and element.tag != "file":
+            continue
+        rel, md5 = element.get("name"), element.get("md5sum")
+        if not rel or not md5:
+            continue
+        if rel.startswith("/") or ".." in Path(rel).parts:
+            raise ManagerError(f"PECL package.xml path invalid: {rel}", 5)
+        target = Path(source) / rel
+        if target.is_symlink() or not target.is_file():
+            raise ManagerError(f"PECL package file missing: {rel}", 5)
+        actual = hashlib.md5(target.read_bytes()).hexdigest()
+        if actual != md5.lower():
+            raise ManagerError(
+                f"PECL package file checksum mismatch: {rel}", 5)
+        checked += 1
+    if checked == 0:
+        raise ManagerError("PECL package.xml lists no verifiable files", 5)
+    return checked
+
+
+def install_artifact(m, source, target, digest):
+    """SEC-012/014: one privileged artifact-install path for root and
+    sudo alike -- stage beside the target, checksum the staged file,
+    atomic rename, checksum the result. A sudo install is never a
+    direct unverified copy from a build-user-owned path."""
+    source, target = Path(source), Path(target)
+    if m.sandbox or os.geteuid() == 0:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent),
+                                        prefix=".artifact-")
+        os.close(fd)
+        Path(tmp_name).unlink()
+        try:
+            copy_stream_verified(source, tmp_name,
+                                 expected_sha256=digest)
+            os.chmod(tmp_name, 0o755)
+            os.replace(tmp_name, target)
+            fsync_dir(target.parent)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+    else:
+        staged = target.parent / f".{target.name}.artifact-{os.getpid()}"
+        try:
+            m.run(["install", "-D", "-m", "0755", "--", str(source),
+                   str(staged)], privileged=True)
+            m._verify_privileged_file(staged, digest)
+            m.run(["mv", "--", str(staged), str(target)],
+                  privileged=True)
+        except BaseException:
+            m.run(["rm", "-f", "--", str(staged)], privileged=True,
+                  check=False, capture=True)
+            raise
+    m._verify_privileged_file(target, digest)
+
+
+def install_pecl(m, version, extension, expected_sha256=None):
     m.preflight_mutating()
     name, _, pin = extension.partition(":")
     if not EXT_RE.fullmatch(name) or (pin and not re.fullmatch(
@@ -2531,11 +3316,12 @@ def install_pecl(m, version, extension):
     # SEC-002: never run `pecl install` or third-party `make install`
     # as root. Always build the official tarball unprivileged into a
     # stage and install only the validated .so artifact.
-    build_pecl_tarball(m, version, name, pin)
+    build_pecl_tarball(m, version, name, pin,
+                       expected_sha256=expected_sha256)
     return set_extension(m, version, name, True)
 
 
-def build_pecl_tarball(m, version, name, pin):
+def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
     if not pin:
         request = urllib.request.Request(
             f"https://pecl.php.net/rest/r/{name.lower()}/stable.txt",
@@ -2547,14 +3333,44 @@ def build_pecl_tarball(m, version, name, pin):
     url = f"https://pecl.php.net/get/{name}-{pin}.tgz"
     user, drop = build_user()
     if drop and not m.sandbox:
-        work = Path(tempfile.mkdtemp(prefix="php-manager-pecl-",
-                                     dir="/var/tmp"))
+        work = Path(tempfile.mkdtemp(
+            prefix="php-manager-pecl-",
+            dir=str(choose_work_parent(m, 512 * 1024 * 1024,
+                                       "PECL build tree"))))
         shutil.chown(work, user=user)
         work.chmod(0o700)
     else:
         work = Path(tempfile.mkdtemp(prefix="php-manager-pecl-"))
     try:
-        require_space(work, 512 * 1024 * 1024, "PECL build tree")
+        require_space_many([(work, 512 * 1024 * 1024, "PECL build tree"),
+                            (m.backup_root, 64 * 1024 * 1024,
+                             "PECL backup")])
+        # SEC-012 supply chain: release metadata from pecl.php.net REST
+        # (exact size), optional operator-pinned SHA-256, and per-file
+        # MD5 verification against the tarball's package.xml below.
+        # PECL publishes no tarball hash in REST; without a pin the
+        # trust anchor is TLS to pecl.php.net + size + package.xml.
+        meta_request = urllib.request.Request(
+            f"https://pecl.php.net/rest/r/{name.lower()}/{pin}.xml",
+            headers={"User-Agent": "php-manager/1.0"})
+        with urllib.request.urlopen(meta_request, timeout=30) as response:
+            if not response.geturl().startswith("https://pecl.php.net/"):
+                raise ManagerError("Refusing PECL metadata redirect "
+                                   "outside pecl.php.net", 5)
+            meta_xml = response.read(1024 * 1024)
+        try:
+            meta_root = ET.fromstring(meta_xml)
+            ns = {"r": "http://pear.php.net/dtd/rest.release"}
+            meta_name = meta_root.findtext("r:p", namespaces=ns)
+            meta_version = meta_root.findtext("r:v", namespaces=ns)
+            meta_size = int(meta_root.findtext("r:f", namespaces=ns))
+        except (ET.ParseError, TypeError, ValueError):
+            raise ManagerError("PECL release metadata invalid", 5)
+        if meta_name.lower() != name.lower() or meta_version != pin \
+                or meta_size <= 0 or meta_size > 256 * 1024 * 1024:
+            raise ManagerError("PECL release metadata mismatch", 5)
+        if expected_sha256 and not SHA_RE.fullmatch(expected_sha256):
+            raise ManagerError("Invalid PECL SHA-256 pin", 2)
         tarball = work / f"{name}-{pin}.tgz"
         request = urllib.request.Request(
             url, headers={"User-Agent": "php-manager/1.0"})
@@ -2562,12 +3378,19 @@ def build_pecl_tarball(m, version, name, pin):
             if not response.geturl().startswith("https://pecl.php.net/"):
                 raise ManagerError("Refusing PECL redirect outside "
                                    "pecl.php.net", 5)
-            with open(tarball, "wb") as out:
-                shutil.copyfileobj(response, out)
-        if tarball.stat().st_size > 256 * 1024 * 1024:
-            raise ManagerError("PECL tarball too large", 5)
-        with tarfile.open(tarball) as archive:
-            archive.extractall(work, filter="data")
+            size, _digest = copy_stream_verified(
+                response, tarball, expected_sha256=expected_sha256,
+                max_size=256 * 1024 * 1024)
+        if size != meta_size:
+            raise ManagerError(
+                f"PECL tarball size {size} != metadata {meta_size}", 5)
+        if drop and not m.sandbox:
+            shutil.chown(tarball, user=user)
+        # Extract unprivileged: never unpack third-party archives as root.
+        run_as_build_user(
+            m, ["tar", "--no-same-owner", "--no-same-permissions",
+                "-xzf", str(tarball), "-C", str(work)],
+            cwd=work, env=_build_env(work))
         source = work / f"{name}-{pin}"
         if not source.is_dir() or source.is_symlink():
             candidates = [d for d in work.iterdir()
@@ -2575,6 +3398,7 @@ def build_pecl_tarball(m, version, name, pin):
             if len(candidates) != 1:
                 raise ManagerError("Unexpected PECL tarball layout")
             source = candidates[0]
+        _verify_pecl_package_xml(source, name, pin)
         if drop and not m.sandbox:
             m.run(["chown", "-R", f"{user}:", str(work)], privileged=True)
         env = _build_env(work)
@@ -2611,25 +3435,16 @@ def build_pecl_tarball(m, version, name, pin):
         backup = Backup(m, "pecl")
         target = ext_dir / f"{name.lower()}.so"
         backup.snapshot(target)
-        require_space(ext_dir, info.st_size, "PECL artifact install")
-        if m.sandbox or os.geteuid() == 0:
-            ext_dir.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(dir=str(ext_dir),
-                                            prefix=".pecl-")
-            try:
-                with open(so, "rb") as src, os.fdopen(fd, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                os.chmod(tmp_name, 0o755)
-                if file_digest(tmp_name) != digest:
-                    raise ManagerError("PECL artifact changed during install", 4)
-                os.replace(tmp_name, target)
-            except BaseException:
-                Path(tmp_name).unlink(missing_ok=True)
-                raise
-        else:
-            m.run(["install", "-m", "0755", "--", str(so), str(target)],
-                  privileged=True)
-        backup.save()
+        backup_id = backup.save()  # persisted before any mutation
+        require_space_many([(ext_dir, info.st_size,
+                             "PECL artifact install"),
+                            (m.backup_root, info.st_size,
+                             "PECL pre-rollback backup")])
+        try:
+            install_artifact(m, so, target, digest)
+        except Exception:
+            restore_backup(m, backup_id)
+            raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -3105,6 +3920,7 @@ def build_parser(lang):
                                                    "disable", "pecl"])
     p.add_argument("version"); p.add_argument("extension", nargs="?")
     p.add_argument("--from-version")
+    p.add_argument("--sha256", help="operator-pinned PECL tarball SHA-256")
     p = add("tune"); p.add_argument("version")
     p.add_argument("--max-children", type=int)
     p = add("backup"); p.add_argument("--json", action="store_true")
@@ -3112,6 +3928,10 @@ def build_parser(lang):
     p = add("rollback"); p.add_argument("backup_id")
     p.add_argument("--confirm", required=True,
                    help="must be ROLLBACK-<backup-id>")
+    p.add_argument("--allow-legacy-backup", action="store_true",
+                   help="accept a pre-schema-3 manifest (no host/"
+                        "integrity binding)")
+    p = add("recover")
     p = add("retire"); p.add_argument("version")
     p.add_argument("--policy", choices=["keep", "disable", "remove"],
                    required=True)
@@ -3148,7 +3968,7 @@ def main(argv=None):
     mutating = args.command in {
         "dependencies", "install", "upgrade", "setup-fpm", "switch-cli",
         "switch-site", "create-site", "switch-worker",
-        "tune", "rollback", "retire", "backup"} or (
+        "tune", "rollback", "retire", "backup", "recover"} or (
         args.command == "extensions"
         and getattr(args, "action", None) in ("enable", "disable", "pecl"))
     try:
@@ -3244,7 +4064,8 @@ def main(argv=None):
                 if not args.extension:
                     parser.error("extension name required")
                 m.preflight_mutating()
-                install_pecl(m, args.version, args.extension)
+                install_pecl(m, args.version, args.extension,
+                             expected_sha256=args.sha256)
         elif args.command == "tune":
             m.preflight_mutating()
             apply_tune(m, args.version, max_children=args.max_children)
@@ -3269,8 +4090,11 @@ def main(argv=None):
         elif args.command == "rollback":
             if args.confirm != f"ROLLBACK-{args.backup_id}":
                 raise ManagerError(m.t("err_confirm"), 3)
-            restore_backup(m, args.backup_id)
+            restore_backup(m, args.backup_id,
+                           allow_legacy=args.allow_legacy_backup)
             print(m.t("rollback_done", id=args.backup_id))
+        elif args.command == "recover":
+            recover_transaction(m)
         elif args.command == "retire":
             retire_old(m, args.version, args.policy, confirm=args.confirm,
                        allow_apt_remove=args.allow_apt_remove,

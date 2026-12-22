@@ -137,8 +137,8 @@ class ManifestValidationTest(unittest.TestCase):
             pm.restore_backup(fx.m, backup_id)
 
     def test_restore_failure_keeps_current_and_reports(self):
-        # SEC-003/007: nginx reload failure must not report success and
-        # pre-rollback data stays beside the destination.
+        # SEC-003/007/010: nginx reload failure must not report success,
+        # and the pre-rollback state is automatically restored.
         fx = self.fx
         backup_id = fx.make_backup()
         site = fx.root / "etc/nginx/sites-available/example.test"
@@ -148,10 +148,9 @@ class ManifestValidationTest(unittest.TestCase):
                 side_effect=pm.ManagerError("nginx broken")):
             with self.assertRaises(pm.ManagerError) as ctx:
                 pm.restore_backup(fx.m, backup_id)
-        self.assertIn("Rollback incomplete", str(ctx.exception))
-        trash = list(site.parent.glob(".example.test.pre-rollback-*"))
-        self.assertEqual(len(trash), 1)
-        self.assertEqual(trash[0].read_text(), "current\n")
+        self.assertIn("pre-rollback state", str(ctx.exception))
+        self.assertEqual(site.read_text(), "current\n")
+        self.assertFalse(fx.m.journal_path.exists())
 
 
 class DryRunInvarianceTest(unittest.TestCase):

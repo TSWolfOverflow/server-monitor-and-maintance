@@ -33,7 +33,12 @@ aaPanel, CyberCP): the tool detects them and stops.
   are switched by explicit commands. Every switch checks extension
   parity and consumers first, backs up, verifies, and rolls back on
   failure. Backups live in `/var/backups/php-manager/<id>` with a
-  `manifest.json` (file hashes, service and alternatives state).
+  `manifest.json` (file hashes, full UID/GID/mode/ACL/xattr/mtime
+  metadata, service and alternatives state, host + HMAC integrity
+  binding). A failed rollback automatically restores the exact
+  pre-rollback state; if the process is killed mid-rollback, run
+  `recover` before any other mutation. Pre-schema-3 backups need
+  `--allow-legacy-backup`.
 
 ## Lenh chinh / Main commands
 
@@ -57,10 +62,11 @@ $M extensions list 8.6.1
 $M extensions check 8.6.1 --from-version 8.3.6
 $M extensions enable 8.6.1 redis        # shared .so already present
 $M extensions disable 8.6.1 redis
-$M extensions pecl 8.6.1 redis          # compile from PECL, then enable
+$M extensions pecl 8.6.1 redis --sha256 <pin>  # verified PECL build+enable
 $M tune 8.6.1                           # security/performance profile
 $M backup && $M backups
 $M rollback <backup-id> --confirm ROLLBACK-<backup-id>
+$M recover                   # finish recovering an interrupted rollback
 $M retire 8.3.6 --policy keep
 $M retire 8.3.6 --policy disable        # FPM off, CLI binary stays
 $M retire 8.3.6 --policy remove --confirm REMOVE-8.3.6 --allow-apt-remove

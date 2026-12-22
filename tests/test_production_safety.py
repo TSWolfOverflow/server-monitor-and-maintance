@@ -188,7 +188,7 @@ class LowResourceTest(unittest.TestCase):
     def test_fpm_budget_no_fixed_floor(self):
         fx = Fixture(self)
         small = pm.fpm_ram_budget(fx.m, {"effective_total": 256 * pm.MIB})
-        self.assertEqual(small["new_pool_max_children"], 1)
+        self.assertEqual(small["new_pool_max_children"], 0)  # SEC-027: no floor grant
         self.assertLessEqual(small["opcache_mb"], 32)
 
     def test_env_allowlist(self):

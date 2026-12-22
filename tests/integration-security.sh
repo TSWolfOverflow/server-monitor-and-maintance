@@ -107,14 +107,23 @@ ok "dry-run invariance (nginx/state/backups unchanged)"
 # Pin a known PHP-8.6-compatible release; stable.txt may point at an RC.
 PECL_EXT="${PECL_EXT:-apcu}"
 PECL_VER="${PECL_VER:-5.2.0}"
-PECL_SHA="$(curl -fsSL "https://pecl.php.net/get/$PECL_EXT-$PECL_VER.tgz" | sha256sum | cut -d' ' -f1)"
-$M extensions pecl "$NEW" "$PECL_EXT:$PECL_VER" --sha256 "$PECL_SHA" >/dev/null
+# SEC-029: hardcoded out-of-band pin for apcu 5.2.0 (not TOFU).
+PECL_SHA="${PECL_SHA:-3ee4330c8405c30f2befa8af0824d634cd8a08abf0393f999a56d2e44069281b}"
+# This disposable host does not delegate cgroup controllers
+# (SEC-026 enforcement BLOCKED here); operator explicitly
+# accepts polling-only for the test build.
+$M extensions pecl "$NEW" "$PECL_EXT:$PECL_VER" --sha256 "$PECL_SHA" \
+  --allow-unconfined-build >/dev/null
 "/opt/php-$NEW/bin/php" -r 'exit(extension_loaded(getenv("PECL_EXT") ?: "apcu") ? 0 : 1);'
 ok "SEC-012 PECL pinned-sha256 install loads"
 if $M extensions pecl "$NEW" "$PECL_EXT:$PECL_VER" \
      --sha256 0000000000000000000000000000000000000000000000000000000000000000 \
+     --allow-unconfined-build \
      >/dev/null 2>&1; then echo "FAIL wrong PECL pin accepted"; exit 1; fi
 ok "SEC-012 wrong PECL pin rejected"
+if $M extensions pecl "$NEW" "$PECL_EXT:$PECL_VER" \
+     >/dev/null 2>&1; then echo "FAIL unpinned PECL accepted"; exit 1; fi
+ok "SEC-029 unpinned PECL rejected before download"
 
 $M health >/dev/null
 ok "health after security integration"

@@ -421,17 +421,31 @@ def detect_resources(root="/"):
     except (AttributeError, OSError):
         affinity = os.cpu_count() or 1
     cgroup = root / "sys/fs/cgroup"
-    cpu_quota = None
-    cpu_max = cgroup / "cpu.max"
+    # SEC-026: limits live on this process's own cgroup and its
+    # ancestors, not the hierarchy root. Reading the root made a
+    # 256 MiB systemd scope invisible (budget used host RAM).
+    own = ""
     try:
-        cpu_max_exists = cpu_max.exists()
+        for line in (root / "proc/self/cgroup").read_text(
+                encoding="utf-8").splitlines():
+            if line.startswith("0::"):
+                own = line[3:].strip()
     except OSError:
-        cpu_max_exists = False
-    if cpu_max_exists:
+        pass
+    # In a cgroup namespace the path may carry ../ offsets that
+    # escape the visible root; clamp them away.
+    parts = [part for part in own.split("/")
+             if part not in ("", ".", "..")]
+    chain = [cgroup.joinpath(*parts[:i])
+             for i in range(len(parts), -1, -1)]
+    cpu_quota = None
+    for node in chain:
         try:
-            quota, period = cpu_max.read_text().split()[:2]
+            quota, period = (node / "cpu.max").read_text().split()[:2]
             if quota != "max":
-                cpu_quota = int(quota) / int(period)
+                value = int(quota) / int(period)
+                cpu_quota = value if cpu_quota is None else min(
+                    cpu_quota, value)
         except (OSError, ValueError):
             pass
     if cpu_quota is None:
@@ -439,8 +453,16 @@ def detect_resources(root="/"):
         period = _read_int_file(cgroup / "cpu/cpu.cfs_period_us")
         if quota and period and quota > 0:
             cpu_quota = quota / period
-    mem_limit = _read_int_file(cgroup / "memory.max")
-    mem_current = _read_int_file(cgroup / "memory.current")
+    mem_limit = None
+    mem_current = None
+    for node in chain:
+        limit = _read_int_file(node / "memory.max")
+        if limit is not None:
+            mem_limit = limit if mem_limit is None else min(
+                mem_limit, limit)
+        current = _read_int_file(node / "memory.current")
+        if current is not None and mem_current is None:
+            mem_current = current
     if mem_limit is None:
         mem_limit = _read_int_file(
             cgroup / "memory/memory.limit_in_bytes")
@@ -448,6 +470,34 @@ def detect_resources(root="/"):
             cgroup / "memory/memory.usage_in_bytes")
         if mem_limit is not None and mem_limit > 1 << 62:
             mem_limit = None
+    if mem_limit is None and cpu_quota is None and own \
+            and root == Path("/"):
+        # Cgroup namespace hides the scope's files (container);
+        # ask systemd for this unit's configured limits instead.
+        unit = own.rstrip("/").rsplit("/", 1)[-1]
+        if unit.endswith((".scope", ".service")):
+            try:
+                out = subprocess.run(
+                    ["systemctl", "show", unit, "-p", "MemoryMax",
+                     "-p", "MemoryCurrent",
+                     "-p", "CPUQuotaPerSecUSec"],
+                    capture_output=True, text=True, timeout=10)
+                props = dict(line.split("=", 1) for line in
+                             out.stdout.splitlines() if "=" in line)
+                value = props.get("MemoryMax", "")
+                if value.isdigit() and int(value) < 1 << 62:
+                    mem_limit = int(value)
+                value = props.get("MemoryCurrent", "")
+                if value.isdigit():
+                    mem_current = int(value)
+                value = props.get("CPUQuotaPerSecUSec", "")
+                match = re.fullmatch(r"([0-9.]+)(us|ms|s)", value)
+                if match:
+                    scale = {"us": 1e-6, "ms": 1e-3, "s": 1.0}
+                    cpu_quota = float(match.group(1)) * scale[
+                        match.group(2)]
+            except (OSError, subprocess.SubprocessError):
+                pass
     load = None
     try:
         load = float((root / "proc/loadavg").read_text().split()[0])
@@ -474,6 +524,8 @@ def detect_resources(root="/"):
     effective_total = mem_total
     if mem_limit is not None and effective_total is not None:
         effective_total = min(effective_total, mem_limit)
+    if effective_available is not None and effective_total is not None:
+        effective_available = min(effective_available, effective_total)
     return {
         "cpus_affinity": affinity,
         "cpus_effective": min(affinity, cpu_quota)
@@ -533,11 +585,15 @@ def resource_budget(resources=None, peak_bytes=BUILD_PEAK_BYTES,
                     "use a trusted APT package update or build on "
                     "another machine and transfer a verified "
                     "artifact. Swap/services will not be touched.")}
+    # SEC-026: hard cgroup ceiling sized to the build, not to all
+    # usable RAM. One job = one core of CPU quota by default.
+    memory_max = min(usable,
+                     int(peak_bytes * jobs * 1.25) + 128 * MIB)
     return {"ok": True, "jobs": jobs, "resources": res,
             "reserve": reserve, "usable": usable, "capped": capped,
-            "memory_max": usable,
-            "cpu_quota_percent": max(
-                20, min(100, int(res["cpus_effective"] * 100)))}
+            "memory_max": memory_max,
+            "cpu_quota_percent": jobs * 100,
+            "tasks_max": max(256, 128 * jobs)}
 
 
 def disk_budget(path, needed_bytes, needed_inodes=0):
@@ -1010,6 +1066,15 @@ class Manager:
         self.dry_run = dry_run
         self._lock_handle = None
         self.commands_run = []  # for tests / audit, argv only, no secrets
+        # SEC-026..029 operator confirmations (explicit flags only).
+        self.allow_unconfined_build = False
+        self.apt_trust_token = os.environ.get(
+            "PHP_MANAGER_APT_TRUST_TOKEN")
+        self.interactive = False
+        self._apt_trust_ok = False
+        self._apt_trust_digest = None
+        self._active_tx = None
+        self._cgroup_checked = None
 
     # -- i18n / paths -------------------------------------------------
     def t(self, key, **kw):
@@ -1297,9 +1362,17 @@ class Manager:
         # (backup_id is the pre-transaction rollback backup, so a
         # committed APT journal must not be verified against it).
         # Journals written before the field existed are rollbacks.
-        if set(data) not in (expected_keys,
-                             expected_keys | {"transaction_kind"}):
+        allowed = [expected_keys,
+                   expected_keys | {"transaction_kind"},
+                   expected_keys | {"apt_trust_digest"},
+                   expected_keys | {"transaction_kind",
+                                    "apt_trust_digest"}]
+        if set(data) not in allowed:
             bad(f"keys {sorted(set(data) ^ expected_keys)}")
+        digest = data.get("apt_trust_digest")
+        if digest is not None and not (
+                isinstance(digest, str) and SHA_RE.fullmatch(digest)):
+            bad("apt_trust_digest")
         if data.get("transaction_kind", "rollback") not in (
                 "rollback", "apt", "install", "mutation"):
             bad("transaction_kind")
@@ -1359,6 +1432,11 @@ class Manager:
         self.require_root_for_mutation()
         self.ensure_state_dirs()
         signed = dict(data)
+        # SEC-028: bind operator APT consent into the journal so
+        # recovery auto-consents only to the identical finding set.
+        if getattr(self, "_apt_trust_digest", None) and \
+                "apt_trust_digest" not in signed:
+            signed["apt_trust_digest"] = self._apt_trust_digest
         signed["integrity"] = "0" * 64
         self._validate_journal(signed, verify_integrity=False)
         signed["integrity"] = journal_integrity(
@@ -1865,6 +1943,19 @@ class Manager:
             try:
                 text = conf.read_text(encoding="utf-8", errors="replace")
             except OSError:
+                # SEC-027: an unreadable pool still consumes RAM;
+                # mark unknown so budget gates fail closed.
+                pool_version = None
+                match = re.search(r"/opt/php-(\d+\.\d+\.\d+)/",
+                                  str(conf)) or re.search(
+                    r"/etc/php/(\d+\.\d+)/", str(conf))
+                if match:
+                    pool_version = match.group(1)
+                pools.append({"file": str(conf), "name": conf.stem,
+                              "listen": None, "user": None,
+                              "group": None, "max_children": None,
+                              "version": pool_version,
+                              "unknown": True})
                 continue
             name = re.search(r"^\[([^\]]+)\]", text, re.M)
             listen = re.search(r"^listen\s*=\s*(\S+)", text, re.M)
@@ -2743,17 +2834,17 @@ APT_SECURITY_OPTIONS = [
     "-o", "Acquire::AllowInsecureRepositories=false",
     "-o", "Acquire::https::Verify-Peer=true",
     "-o", "Acquire::https::Verify-Host=true",
+    "-o", "APT::Get::AllowUnauthenticated=false",
 ]
 
 
-def apt_supply_chain_audit(m):
-    """SEC-025: surface third-party APT sources/hooks before any APT
-    mutation. We never add repositories ourselves; if the operator
-    already has non-Ubuntu sources or invoke hooks, say so loudly
-    instead of silently amplifying them as root."""
-    warnings = []
-    if m.sandbox:
-        return warnings
+def apt_trust_findings(m):
+    """SEC-028: third-party APT sources/hooks are findings that
+    block APT mutation until the operator confirms the exact set.
+    Returns (findings, digest); digest binds file contents, so a
+    source added tomorrow is not covered by today's confirmation."""
+    findings = []
+    digests = []
     official = ("archive.ubuntu.com", "security.ubuntu.com",
                 "ports.ubuntu.com", "mirror.cogentco.com")
     source_files = []
@@ -2768,33 +2859,131 @@ def apt_supply_chain_audit(m):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            findings.append(f"unreadable APT source file {path}")
             continue
-        for url in re.findall(r"https?://([^/\s]+)", text):
-            host = url.split("@")[-1].split(":")[0]
-            if not any(host == ok or host.endswith("." + ok)
-                       for ok in official):
-                warnings.append(
+        active = "\n".join(
+            line for line in text.splitlines()
+            if not line.strip().startswith("#"))
+        if re.search(r"^Enabled:\s*no\s*$", active, re.M | re.I):
+            continue
+        found = False
+        for scheme, host in re.findall(
+                r"([a-z][a-z0-9+.-]*)://([^/\s]*)", active):
+            host = host.split("@")[-1].split(":")[0]
+            if scheme not in ("http", "https"):
+                findings.append(
+                    f"non-http APT source {scheme}://{host} in {path}")
+                found = True
+            elif not any(host == ok or host.endswith("." + ok)
+                         for ok in official):
+                findings.append(
                     f"non-Ubuntu APT source {host} in {path}")
+                found = True
+        if re.search(r"\b(trusted|allow-insecure)\s*=\s*yes\b",
+                     active, re.I):
+            findings.append(f"APT source disables signature checks "
+                            f"in {path}")
+            found = True
+        for key in re.findall(r"signed-by[= ]([^\s\]]+)", active):
+            if not re.fullmatch(
+                    r"/usr/share/keyrings/ubuntu-[^/]+\.gpg", key):
+                findings.append(
+                    f"APT source signed by non-Ubuntu key {key} "
+                    f"in {path}")
+                found = True
+        if found:
+            digests.append(hashlib.sha256(
+                text.encode()).hexdigest())
+    conf_files = []
+    apt_conf = m.p("/etc/apt/apt.conf")
+    if apt_conf.is_file():
+        conf_files.append(apt_conf)
     conf_dir = m.p("/etc/apt/apt.conf.d")
     if conf_dir.is_dir():
-        for path in sorted(conf_dir.iterdir()):
-            if not path.is_file():
-                continue
-            try:
-                text = path.read_text(encoding="utf-8",
-                                      errors="replace")
-            except OSError:
-                continue
-            if re.search(r"(Pre|Post)-Invoke", text):
-                warnings.append(f"APT invoke hook in {path}")
-    return sorted(set(warnings))
+        conf_files += [path for path in sorted(conf_dir.iterdir())
+                       if path.is_file()]
+    hook_re = re.compile(
+        r"(Pre|Post)-(Invoke|Install-Pkgs)|DPkg::Tools::|"
+        r'Dir::Bin::|AllowUnauthenticated\s+"?true|'
+        r'Acquire::[^\s"]*Proxy')
+    for path in conf_files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            findings.append(f"unreadable APT config file {path}")
+            continue
+        active = "\n".join(
+            line for line in text.splitlines()
+            if not line.strip().startswith("//"))
+        # Ubuntu's own debconf preconfigure hook is the one
+        # default; every other hook/redirection is a finding.
+        active = active.replace(
+            'DPkg::Pre-Install-Pkgs '
+            '{"/usr/sbin/dpkg-preconfigure --apt || true";};', "")
+        if hook_re.search(active):
+            findings.append(f"APT hook/redirection in {path}")
+            digests.append(hashlib.sha256(
+                text.encode()).hexdigest())
+    findings = sorted(set(findings))
+    digest = hashlib.sha256(
+        ("\n".join(findings + sorted(digests))).encode()
+    ).hexdigest() if findings else None
+    return findings, digest
 
 
-def warn_apt_supply_chain(m):
-    for warning in apt_supply_chain_audit(m):
-        print(f"Warning (SEC-025): {warning}. Package maintainer "
-              "scripts and hooks run as root during APT operations; "
-              "verify this source/hook is operator-approved.")
+def apt_supply_chain_audit(m):
+    return apt_trust_findings(m)[0]
+
+
+def require_apt_trust(m, context="APT operation"):
+    """SEC-028: block, do not warn. Consent is the exact token
+    TRUST-APT-<digest12> via --confirm-third-party-apt, or typed
+    interactively once per session. Dry-run only reports."""
+    if m.sandbox:
+        return
+    findings, digest = apt_trust_findings(m)
+    if not findings:
+        return
+    token = f"TRUST-APT-{digest[:12]}"
+    if m.dry_run:
+        print(f"[dry-run] {context} would be BLOCKED (SEC-028) by "
+              "unverified APT sources/hooks:")
+        for finding in findings:
+            print(f"  - {finding}")
+        print(f"  Confirm explicitly with "
+              f"--confirm-third-party-apt {token}")
+        return
+    if getattr(m, "_apt_trust_ok", False) and \
+            getattr(m, "_apt_trust_digest", None) == digest:
+        return
+    if getattr(m, "apt_trust_token", None) == token:
+        m._apt_trust_ok = True
+        m._apt_trust_digest = digest
+        print(f"Operator confirmed unverified APT sources/hooks "
+              f"({token}); maintainer scripts/hooks run as root.")
+        return
+    if getattr(m, "interactive", False):
+        print(f"BLOCKED (SEC-028): unverified APT sources/hooks "
+              f"would run as root during {context}:")
+        for finding in findings:
+            print(f"  - {finding}")
+        try:
+            typed = input(f"Type {token} to confirm exactly "
+                          "these, anything else cancels: ").strip()
+        except EOFError:
+            typed = ""
+        if typed == token:
+            m._apt_trust_ok = True
+            m._apt_trust_digest = digest
+            return
+        raise ManagerError(
+            "APT operation cancelled: third-party sources/hooks "
+            "not confirmed (SEC-028)", 3)
+    raise ManagerError(
+        f"Blocked (SEC-028): unverified APT sources/hooks would "
+        f"run as root during {context}: " + "; ".join(findings)
+        + f". If the operator verified exactly these, rerun with "
+          f"--confirm-third-party-apt {token}", 3)
 
 
 def _apt_env():
@@ -2886,7 +3075,7 @@ def _apt_simulate(m, args):
 
 
 def _apt_run(m, args):
-    warn_apt_supply_chain(m)
+    require_apt_trust(m)
     return m.run(["apt-get", "-y", "--no-install-recommends",
                   "-o", "Dpkg::Options::=--force-confold"]
                  + APT_SECURITY_OPTIONS + args,
@@ -2905,6 +3094,7 @@ def reconcile_apt_state(m, desired, artifacts=None):
     """
     if m.sandbox or m.dry_run:
         return []
+    require_apt_trust(m, "APT state reconciliation")
     failures = []
     audit = m.run(["dpkg", "--audit"], check=False, capture=True,
                   env=_apt_env())
@@ -3654,6 +3844,7 @@ def journaled_mutation(m, label):
         "created_at": datetime.now(timezone.utc).isoformat()}
     journal = m.write_journal(journal)
     m._journal_active = True
+    m._active_tx = tx
     old_handlers = {}
     def _interrupt(signum, frame):
         raise ManagerError(
@@ -3692,6 +3883,7 @@ def journaled_mutation(m, label):
         m.clear_journal()
     finally:
         m._journal_active = False
+        m._active_tx = None
         for sig, handler in old_handlers.items():
             try:
                 signal.signal(sig, handler)
@@ -3755,6 +3947,17 @@ def recover_transaction(m):
         return None
     pre_id = journal["pre_rollback_id"]
     backup_id = journal["backup_id"]
+    # SEC-026: a killed manager may leave its build scope running;
+    # stop the transaction-derived unit before touching state.
+    stop_build_scopes(m, [journal["transaction_id"],
+                          journal.get("recovery_transaction_id")])
+    # SEC-028: auto-consent only to the identical APT finding set
+    # the operator confirmed when the transaction started.
+    if journal.get("apt_trust_digest") and not m.sandbox:
+        _findings, digest = apt_trust_findings(m)
+        if digest == journal["apt_trust_digest"]:
+            m._apt_trust_ok = True
+            m._apt_trust_digest = digest
     _d, _mf, pre_prepared = _validate_backup(m, pre_id)
     _d, _mf, target_prepared = _validate_backup(m, backup_id)
     m._recovering = True
@@ -3996,7 +4199,7 @@ def _download_apt_artifacts(m, backup, packages):
     apt_dir.mkdir(parents=True, exist_ok=True)
     apt_dir.chmod(0o700)
     pins = [f"{pkg['name']}={pkg['version']}" for pkg in packages]
-    warn_apt_supply_chain(m)
+    require_apt_trust(m)
     result = m.run(["apt-get"] + APT_SECURITY_OPTIONS
                    + ["download"] + pins, privileged=True,
                    check=False, capture=True, cwd=str(apt_dir),
@@ -4038,6 +4241,7 @@ def install_dependencies(m, with_nginx=False):
     that would upgrade/remove existing packages is refused."""
     m.preflight_mutating()
     packages = list(BUILD_PACKAGES) + (["nginx"] if with_nginx else [])
+    require_apt_trust(m, "dependency install")
     if m.dry_run:
         print(m.t("dry_run"))
         print("apt-get install -y --no-install-recommends "
@@ -4047,7 +4251,6 @@ def install_dependencies(m, with_nginx=False):
         print(m.t("info_deps"))
         return
     print(m.t("info_deps"))
-    warn_apt_supply_chain(m)
     apt = ["apt-get"] + APT_SECURITY_OPTIONS + [
            "-o", "Acquire::Retries=2",
            "-o", "Acquire::http::Timeout=30",
@@ -4166,26 +4369,142 @@ def _tree_size_inodes(path):
     return size, inodes
 
 
+def cgroup_enforcement(m):
+    """SEC-026: systemd scope properties are not proof of kernel
+    enforcement. Controllers must be delegated in this hierarchy;
+    otherwise MemoryMax/TasksMax are silently ignored (verified
+    in a container with empty cgroup.controllers)."""
+    if getattr(m, "_cgroup_checked", None) is not None:
+        return m._cgroup_checked
+    result = {"enforced": False, "reason": "systemd not running"}
+    if shutil.which("systemd-run") and m.systemd_running():
+        try:
+            controllers = Path(
+                "/sys/fs/cgroup/cgroup.controllers").read_text().split()
+        except OSError:
+            controllers = []
+        missing = [c for c in ("memory", "cpu", "pids")
+                   if c not in controllers]
+        if missing:
+            result = {"enforced": False,
+                      "reason": "cgroup controllers not delegated "
+                                f"({', '.join(missing)} missing); "
+                                "scope limits would not be "
+                                "enforced by the kernel"}
+        else:
+            result = {"enforced": True,
+                      "io": "io" in controllers,
+                      "reason": "controllers delegated: "
+                                + " ".join(controllers)}
+    m._cgroup_checked = result
+    return result
+
+
+def build_scope_unit(m):
+    tx = getattr(m, "_active_tx", None) or uuid.uuid4().hex
+    return f"php-manager-build-{tx[:12]}.scope"
+
+
+def stop_build_scopes(m, transaction_ids):
+    """SEC-026: stop transaction-derived build scopes (cgroup kill
+    reaches setsid/double-forked children too)."""
+    if m.sandbox or not shutil.which("systemctl"):
+        return
+    for tx in transaction_ids:
+        if tx and re.fullmatch(r"[a-f0-9]{32}", tx):
+            unit = f"php-manager-build-{tx[:12]}.scope"
+            subprocess.run(["systemctl", "stop", unit],
+                           capture_output=True, timeout=30)
+
+
+def _scope_argv(m, budget, unit, timeout, work_dir):
+    memory_max = budget.get("memory_max") or BUILD_PEAK_BYTES
+    props = [
+        f"MemoryMax={memory_max}",
+        f"MemoryHigh={int(memory_max * 0.8)}",
+        "MemorySwapMax=0",
+        f"CPUQuota={budget.get('cpu_quota_percent', 100)}%",
+        "CPUWeight=10",
+        f"TasksMax={budget.get('tasks_max', 256)}",
+        "IOWeight=10",
+        f"RuntimeMaxSec={timeout + 60}",
+        "KillMode=control-group",
+    ]
+    # IO bandwidth cap only when the backing block device resolves
+    # (overlay/tmpfs have no /dev/block node; IOWeight still set).
+    if work_dir:
+        try:
+            dev = os.stat(work_dir).st_dev
+            node = f"/dev/block/{os.major(dev)}:{os.minor(dev)}"
+            if os.path.exists(node):
+                props.append(f"IOReadBandwidthMax={node} 64M")
+                props.append(f"IOWriteBandwidthMax={node} 64M")
+        except OSError:
+            pass
+    argv = ["systemd-run", "--scope", "--collect", "--quiet",
+            f"--unit={unit}"]
+    for prop in props:
+        argv += ["-p", prop]
+    return argv + ["--"]
+
+
 def run_limited(m, argv, cwd=None, env=None, budget=None,
                 work_dir=None, quota_bytes=None, quota_inodes=None,
-                timeout=3600, label="build"):
-    """Low-resource runner: low CPU/IO priority, own process group,
-    continuous RSS/RAM/disk/inode monitoring, pause under pressure,
-    safe abort (TERM group, grace, KILL group) past hard limits.
-    Running services are never touched to make room."""
+                timeout=3600, label="build", capture=False):
+    """SEC-026 low-resource runner: real cgroup limits (CPU, RAM,
+    tasks, IO) via a systemd scope for the whole build tree,
+    polling as a supplementary layer, pause under pressure, safe
+    abort (scope stop = cgroup kill, then process-group kill).
+    Running services are never touched to make room. If cgroup
+    enforcement is unavailable the build is refused unless the
+    operator explicitly passes --allow-unconfined-build."""
     argv = [str(a) for a in argv]
     if m.dry_run or m.sandbox:
-        return m.run(argv, cwd=cwd, env=env, timeout=timeout)
+        return m.run(argv, cwd=cwd, env=env, timeout=timeout,
+                     capture=capture)
     budget = budget or resource_budget()
+    if not budget.get("ok", True):
+        raise ManagerError(budget["reason"], 3)
     memory_max = budget.get("memory_max") or BUILD_PEAK_BYTES
     reserve = budget.get("reserve") or SERVICE_RESERVE_MIN
+    enforcement = cgroup_enforcement(m)
+    unit = None
     prefix = []
+    if enforcement["enforced"]:
+        unit = build_scope_unit(m)
+        prefix = _scope_argv(m, budget, unit, timeout, work_dir)
+        print(f"[low-resource] {label}: cgroup scope {unit} "
+              f"MemoryMax={memory_max // MIB}MiB "
+              f"CPUQuota={budget.get('cpu_quota_percent', 100)}% "
+              f"TasksMax={budget.get('tasks_max', 256)} IOWeight=10")
+    elif getattr(m, "allow_unconfined_build", False):
+        print(f"Warning (SEC-026): cgroup limits NOT enforced "
+              f"({enforcement['reason']}); operator passed "
+              "--allow-unconfined-build, polling-only protection "
+              f"for {label}.")
+    else:
+        raise ManagerError(
+            f"Refusing to build without enforced cgroup limits "
+            f"(SEC-026): {enforcement['reason']}. Fix cgroup "
+            "delegation/systemd, or explicitly pass "
+            "--allow-unconfined-build to accept polling-only "
+            "protection.", 3)
     if shutil.which("nice"):
         prefix += ["nice", "-n", "10"]
     if shutil.which("ionice"):
         prefix += ["ionice", "-c", "3"]
+    out_file = None
+    stdout_target = None
+    if capture:
+        fd, out_name = tempfile.mkstemp(
+            prefix="php-manager-capture-", dir=str(work_dir or cwd
+                                                  or "/tmp"))
+        out_file = os.fdopen(fd, "wb")
+        stdout_target = out_file
     proc = subprocess.Popen(
-        prefix + argv, cwd=cwd, env=env, start_new_session=True)
+        prefix + argv, cwd=cwd, env=env, start_new_session=True,
+        stdout=stdout_target,
+        stderr=subprocess.STDOUT if capture else None)
     pgid = proc.pid
     started = time.time()
     peak_rss = 0
@@ -4257,6 +4576,11 @@ def run_limited(m, argv, cwd=None, env=None, budget=None,
                 os.killpg(pgid, signal.SIGCONT)
             except OSError:
                 pass
+        # Scope stop first: cgroup kill reaches children that
+        # escaped the process group via setsid/double-fork.
+        if unit:
+            subprocess.run(["systemctl", "stop", unit],
+                           capture_output=True, timeout=30)
         try:
             os.killpg(pgid, signal.SIGTERM)
         except OSError:
@@ -4270,16 +4594,176 @@ def run_limited(m, argv, cwd=None, env=None, budget=None,
                 pass
             proc.wait(timeout=10)
         raise
+    finally:
+        if out_file is not None:
+            out_file.close()
+    output = ""
+    if capture:
+        output = Path(out_name).read_text(
+            encoding="utf-8", errors="replace")[-1024 * 1024:]
+        Path(out_name).unlink(missing_ok=True)
     m._last_build_stats = {
         "label": label, "peak_rss": peak_rss,
-        "seconds": round(time.time() - started, 1)}
+        "seconds": round(time.time() - started, 1),
+        "cgroup_enforced": enforcement["enforced"], "unit": unit}
     print(f"[low-resource] {label} done: peak RSS "
           f"{peak_rss // MIB} MiB, "
           f"{m._last_build_stats['seconds']}s")
     if rc != 0:
         raise ManagerError(
-            f"Command failed ({rc}): {' '.join(argv)}", 4)
-    return subprocess.CompletedProcess(argv, rc, "", "")
+            f"Command failed ({rc}): {' '.join(argv)}"
+            + (f"\n{output[-500:]}" if output else ""), 4)
+    return subprocess.CompletedProcess(argv, rc, output, "")
+
+
+# SEC-029: build isolation bootstrap. Runs as root inside
+# unshare --mount --net --pid --fork --kill-child, assembles an
+# allowlist rootfs (ro /usr + managed prefix, rw work dir, minimal
+# /etc, fresh /dev+/proc+/tmp), pivot_roots, drops to the build
+# user with no_new_privs, execs the command. No network, no
+# /home, /var/www, /etc/nginx, backups or operator data visible.
+ISOLATION_BOOTSTRAP = r"""
+import ctypes, json, os, sys
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+MS_BIND=4096; MS_REC=16384; MS_PRIVATE=262144; MS_REMOUNT=32
+MS_RDONLY=1; MS_NOSUID=2; MS_NODEV=4; MS_NOEXEC=8
+def mount(src,tgt,fstype,flags,data=None):
+    r=libc.mount(src.encode() if src else None, tgt.encode(),
+                 fstype.encode() if fstype else None, flags,
+                 data.encode() if data else None)
+    if r!=0:
+        e=ctypes.get_errno()
+        raise OSError(e, "mount %s -> %s: %s" % (src,tgt,os.strerror(e)))
+spec=json.loads(sys.argv[1]); cmd=sys.argv[3:]
+work=spec["work"]; newroot=spec["rootfs"]
+def dirs(path):
+    cur=""
+    for part in [p for p in path.split("/") if p]:
+        cur+="/"+part
+        try: os.mkdir(cur,0o755)
+        except FileExistsError: pass
+        os.chmod(cur,0o755)
+mount(None,"/",None,MS_REC|MS_PRIVATE)
+dirs(newroot)
+mount("tmpfs",newroot,"tmpfs",MS_NOSUID|MS_NODEV,"mode=755,size=64m")
+def bind_ro(src):
+    dst=newroot+src
+    if os.path.isdir(src): dirs(dst)
+    else:
+        dirs(os.path.dirname(dst)); open(dst,"a").close()
+    mount(src,dst,None,MS_BIND|MS_REC)
+    mount(None,dst,None,MS_BIND|MS_REMOUNT|MS_RDONLY|MS_NOSUID|MS_NODEV)
+bind_ro("/usr")
+for link,target in (("bin","usr/bin"),("lib","usr/lib"),
+                    ("lib64","usr/lib64"),("sbin","usr/sbin")):
+    try: os.symlink(target,newroot+"/"+link)
+    except FileExistsError: pass
+for f in ("/etc/ld.so.cache","/etc/passwd","/etc/group",
+          "/etc/nsswitch.conf","/etc/os-release","/etc/localtime"):
+    if os.path.exists(f): bind_ro(f)
+if os.path.isdir("/etc/alternatives"): bind_ro("/etc/alternatives")
+dirs(newroot+"/dev")
+mount("tmpfs",newroot+"/dev","tmpfs",MS_NOSUID|MS_NOEXEC,
+      "mode=755,size=16m")
+for d in ("null","zero","full","random","urandom","tty"):
+    p=newroot+"/dev/"+d; open(p,"a").close()
+    mount("/dev/"+d,p,None,MS_BIND)
+dirs(newroot+"/dev/pts")
+mount("devpts",newroot+"/dev/pts","devpts",MS_NOSUID|MS_NOEXEC,
+      "newinstance,ptmxmode=0666,mode=620")
+try: os.symlink("pts/ptmx",newroot+"/dev/ptmx")
+except FileExistsError: pass
+dirs(newroot+"/dev/shm")
+mount("tmpfs",newroot+"/dev/shm","tmpfs",
+      MS_NOSUID|MS_NODEV|MS_NOEXEC,"mode=1777,size=64m")
+dirs(newroot+"/proc")
+mount("proc",newroot+"/proc","proc",MS_NOSUID|MS_NODEV|MS_NOEXEC,
+      "hidepid=2")
+dirs(newroot+"/tmp")
+mount("tmpfs",newroot+"/tmp","tmpfs",MS_NOSUID|MS_NODEV,
+      "mode=1777,size=256m")
+for ro in spec.get("ro",[]):
+    if os.path.exists(ro): bind_ro(ro)
+dirs(newroot+work)
+mount(work,newroot+work,None,MS_BIND|MS_REC)
+dirs(newroot+"/.old")
+if libc.syscall(155,newroot.encode(),(newroot+"/.old").encode())!=0:
+    e=ctypes.get_errno()
+    raise OSError(e,"pivot_root: "+os.strerror(e))
+os.chdir("/")
+libc.umount2(b"/.old",2)
+os.rmdir("/.old")
+os.setgroups([]); os.setgid(spec["gid"]); os.setuid(spec["uid"])
+libc.prctl(38,1,0,0,0)
+os.chdir(spec["cwd"])
+os.execvpe(cmd[0],cmd,os.environ)
+"""
+
+
+# SEC-026: supervisor between scope and isolation. If the manager
+# process is SIGKILLed, systemd-run/unshare would otherwise keep
+# the build tree alive as an orphan; the supervisor polls the
+# manager pid+starttime and kills the build group when it dies.
+BUILD_SUPERVISOR = r"""
+import os, signal, subprocess, sys, time
+manager_pid = int(sys.argv[1]); manager_start = sys.argv[2]
+cmd = sys.argv[4:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+def manager_alive():
+    try:
+        stat = open("/proc/%d/stat" % manager_pid).read()
+        fields = stat[stat.rfind(")") + 2:].split()
+        return fields[0] not in ("Z", "X") and \
+            fields[19] == manager_start
+    except OSError:
+        return False
+def kill_tree():
+    for sig, wait in ((signal.SIGTERM, 3), (signal.SIGKILL, 10)):
+        try: os.killpg(proc.pid, sig)
+        except OSError: pass
+        try:
+            proc.wait(timeout=wait); return
+        except subprocess.TimeoutExpired:
+            continue
+def on_term(signum, frame):
+    kill_tree(); sys.exit(128 + signum)
+signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGINT, on_term)
+while proc.poll() is None:
+    if not manager_alive():
+        kill_tree(); sys.exit(137)
+    time.sleep(0.5)
+sys.exit(proc.returncode)
+"""
+
+
+def _proc_starttime(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rfind(")") + 2:].split()[19]
+    except (OSError, IndexError):
+        return "0"
+
+
+def isolated_argv(m, argv, cwd, work_dir, ro_paths=()):
+    """SEC-029: wrap a build command in namespace isolation.
+    Fail closed: no unshare, no build."""
+    if not shutil.which("unshare"):
+        raise ManagerError(
+            "Refusing unisolated build (SEC-029): unshare "
+            "(util-linux) not available for network/filesystem "
+            "isolation.", 3)
+    import pwd
+    user, _drop = build_user()
+    entry = pwd.getpwnam(user)
+    rootfs = f"/tmp/.php-manager-rootfs-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    spec = {"work": str(work_dir), "cwd": str(cwd),
+            "uid": entry.pw_uid, "gid": entry.pw_gid,
+            "ro": [str(p) for p in ro_paths], "rootfs": rootfs}
+    return (["unshare", "--mount", "--net", "--pid", "--fork",
+             "--kill-child", "--mount-proc",
+             sys.executable, "-c", ISOLATION_BOOTSTRAP,
+             json.dumps(spec), "--"] + argv, rootfs)
 
 
 def _build_env(work):
@@ -4306,15 +4790,35 @@ def build_user():
 
 def run_as_build_user(m, cmd, cwd, env, budget=None, work_dir=None,
                       quota_bytes=None, quota_inodes=None,
-                      label="build"):
-    user, need_drop = build_user()
+                      label="build", capture=False, ro_paths=()):
+    """Every third-party build step (extract/configure/make/test/
+    stage, PHP and PECL) runs isolated: no network, allowlist
+    filesystem, build uid, no_new_privs (SEC-029), under the
+    cgroup scope + polling of run_limited (SEC-026)."""
     argv = [str(c) for c in cmd]
-    if need_drop and not m.sandbox:
-        argv = ["runuser", "-u", user, "--"] + argv
-    return run_limited(m, argv, cwd=cwd, env=env, budget=budget,
-                       work_dir=work_dir or cwd,
-                       quota_bytes=quota_bytes,
-                       quota_inodes=quota_inodes, label=label)
+    work = work_dir or cwd
+    if m.sandbox or m.dry_run:
+        return run_limited(m, argv, cwd=cwd, env=env, budget=budget,
+                           work_dir=work, quota_bytes=quota_bytes,
+                           quota_inodes=quota_inodes, label=label,
+                           capture=capture)
+    if os.geteuid() != 0:
+        raise ManagerError(
+            "Refusing unisolated build (SEC-029): build isolation "
+            "needs root to create namespaces, then drops to the "
+            "build user.", 3)
+    wrapped, rootfs = isolated_argv(m, argv, cwd, work, ro_paths)
+    wrapped = [sys.executable, "-c", BUILD_SUPERVISOR,
+               str(os.getpid()), _proc_starttime(os.getpid()),
+               "--"] + wrapped
+    try:
+        return run_limited(m, wrapped, cwd=cwd, env=env,
+                           budget=budget, work_dir=work,
+                           quota_bytes=quota_bytes,
+                           quota_inodes=quota_inodes, label=label,
+                           capture=capture)
+    finally:
+        Path(rootfs).rmdir() if Path(rootfs).is_dir() else None
 
 
 def scan_stage(stage, prefix):
@@ -4487,36 +4991,122 @@ def normalize_stage_modes(stage):
     finally:
         os.close(fd)
 
+FPM_CHILD_BYTES = 64 * MIB
+
+
+def configured_opcache_mb(m, version):
+    """Actual opcache.memory_consumption configured for a version,
+    or None. SEC-027 counts real config, not a recomputed share."""
+    if re.fullmatch(r"\d+\.\d+\.\d+", version or ""):
+        dirs = [m.prefix(version) / "etc" / "conf.d"]
+    else:
+        dirs = [m.p(f"/etc/php/{version}/fpm/conf.d"),
+                m.p(f"/etc/php/{version}/cli/conf.d")]
+    best = None
+    for conf_dir in dirs:
+        if not conf_dir.is_dir():
+            continue
+        for conf in sorted(conf_dir.glob("*.ini")):
+            try:
+                text = conf.read_text(encoding="utf-8",
+                                      errors="replace")
+            except OSError:
+                continue
+            for value in re.findall(
+                    r"^opcache\.memory_consumption\s*=\s*(\d+)",
+                    text, re.M):
+                best = max(best or 0, int(value))
+    return best
+
+
 def fpm_ram_budget(m, resources=None):
-    """Aggregate RAM budget across ALL PHP-FPM versions/pools plus
-    per-master OPcache. No fixed minimum worker count: on a small
-    machine pools get 1 child (ondemand) and OPcache shrinks,
-    instead of a floor that exceeds RAM by construction."""
+    """SEC-027 aggregate budget: ALL versions/pools (old + new +
+    migration copies), actual configured OPcache per master, half
+    of effective RAM reserved for OS/Nginx/database/services.
+    No floors: insufficient budget yields 0, and gates refuse."""
     res = resources or (detect_resources() if not m.sandbox else {
-        "effective_total": 2048 * MIB})
+        "effective_total": 8192 * MIB,
+        "effective_available": 8192 * MIB})
     total = res.get("effective_total") or 2048 * MIB
     budget = total // 2
     pools = m.parse_pools()
     versions = {entry["version"] for entry in pools if entry["version"]}
+    unknown = [entry["file"] for entry in pools
+               if entry.get("unknown")
+               or entry.get("max_children") is None]
     existing_children = sum(entry.get("max_children") or 0
                             for entry in pools)
-    child_bytes = 64 * MIB
     masters = max(1, len(versions))
-    opcache_mb = max(16, min(256, (budget // masters // 4) // MIB))
-    committed = existing_children * child_bytes \
-        + masters * opcache_mb * MIB
+    # Share for a NEW master; existing masters count at their
+    # configured value (never assumed to shrink).
+    opcache_mb = min(256, (budget // masters // 4) // MIB)
+    configured = {}
+    for version in versions:
+        value = configured_opcache_mb(m, version)
+        configured[version] = value if value is not None \
+            else int(opcache_mb)
+    committed = existing_children * FPM_CHILD_BYTES \
+        + sum(configured.values()) * MIB
     remaining = max(0, budget - committed)
     return {"total": total, "budget": budget, "pools": len(pools),
-            "versions": masters,
+            "versions": masters, "version_set": versions,
             "existing_children": existing_children,
             "opcache_mb": int(opcache_mb),
+            "configured_opcache": configured,
+            "unknown_pools": unknown,
+            "available": res.get("effective_available"),
             "committed": committed, "remaining": remaining,
-            "new_pool_max_children": max(
-                1, min(50, remaining // child_bytes or 1))}
+            "new_pool_max_children": min(
+                50, remaining // FPM_CHILD_BYTES)}
 
 
-def tune_ini_content(m, version, opcache_so=None):
-    opcache_mb = fpm_ram_budget(m)["opcache_mb"]
+def fpm_budget_gate(m, add_children=0, add_masters=0,
+                    add_opcache_mb=0, what="FPM change",
+                    resources=None):
+    """SEC-027: refuse to grant workers/OPcache beyond budget.
+    Dual gate: aggregate ceiling (total/2, old+new+migration
+    counted) and real available RAM after a service reserve.
+    Existing production config is never reduced by this gate."""
+    info = fpm_ram_budget(m, resources=resources)
+    if add_children <= 0 and add_masters <= 0 and add_opcache_mb <= 0:
+        return info
+    if info["unknown_pools"]:
+        raise ManagerError(
+            f"Refusing {what} (SEC-027): pool config unreadable or "
+            "missing pm.max_children, RAM use unknown: "
+            + ", ".join(info["unknown_pools"]), 3)
+    delta = add_children * FPM_CHILD_BYTES \
+        + (add_masters * info["opcache_mb"]
+           + add_opcache_mb) * MIB
+    if info["committed"] + delta > info["budget"]:
+        raise ManagerError(
+            f"Refusing {what} (SEC-027): FPM RAM budget exceeded. "
+            f"Committed {info['committed'] // MIB} MiB "
+            f"({info['existing_children']} workers across "
+            f"{info['versions']} version(s) + configured OPcache), "
+            f"adding {delta // MIB} MiB, budget "
+            f"{info['budget'] // MIB} MiB of "
+            f"{info['total'] // MIB} MiB total (half reserved for "
+            "OS/Nginx/database). Retire/disable the old version or "
+            "reduce pools first; existing config was not changed.",
+            3)
+    available = info.get("available")
+    if available is not None and not m.sandbox:
+        reserve = max(384 * MIB, info["total"] // 4)
+        if delta > available - reserve:
+            raise ManagerError(
+                f"Refusing {what} (SEC-027): only "
+                f"{available // MIB} MiB RAM available with "
+                f"running services, {reserve // MIB} MiB must stay "
+                f"reserved, adding {delta // MIB} MiB of FPM "
+                "workers/OPcache would overcommit. Existing "
+                "config was not changed.", 3)
+    return info
+
+
+def tune_ini_content(m, version, opcache_so=None, opcache_mb=None):
+    if opcache_mb is None:
+        opcache_mb = fpm_ram_budget(m)["opcache_mb"]
     lines = [
         "; Managed by php-manager. Edit via: php-manager tune",
         "expose_php=Off", "display_errors=Off",
@@ -4540,6 +5130,11 @@ def pool_content(m, version, name="www", user="www-data", group="www-data",
                  max_children=None):
     if max_children is None:
         max_children = fpm_ram_budget(m)["new_pool_max_children"]
+        if max_children < 1:
+            raise ManagerError(
+                "Refusing new FPM pool (SEC-027): RAM budget "
+                "cannot fit even one worker; retire/disable an "
+                "old version or reduce pools first.", 3)
     socket = m.socket_path(version, name)
     return f"""[{name}]
 user = {user}
@@ -4611,6 +5206,45 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
         print(f"  FPM {version}: unit {m.unit_name(version)}, "
               f"socket {m.socket_path(version)}")
         return backup
+    # SEC-027 gate before writing: migration copies and a new
+    # master/OPcache count against the aggregate budget with the
+    # old version still running. Pools already present in the
+    # target are already committed, delta 0.
+    budget_info = fpm_ram_budget(m)
+    add_children = 0
+    if pools_from:
+        old_row = m.find_installed(pools_from)
+        if old_row:
+            source_dir = (m.prefix(pools_from) / "etc" / "pool.d"
+                          if old_row["kind"] == "managed" else
+                          m.p(f"/etc/php/{branch_of(pools_from)}"
+                              "/fpm/pool.d"))
+            if source_dir.is_dir():
+                for conf in sorted(source_dir.glob("*.conf")):
+                    if (pool_dir / conf.name).exists():
+                        continue
+                    try:
+                        text = conf.read_text(
+                            encoding="utf-8", errors="replace")
+                    except OSError:
+                        raise ManagerError(
+                            "Refusing pool migration (SEC-027): "
+                            f"unreadable source pool {conf}", 3)
+                    match = re.search(
+                        r"^pm\.max_children\s*=\s*(\d+)",
+                        text, re.M)
+                    if not match:
+                        raise ManagerError(
+                            "Refusing pool migration (SEC-027): "
+                            f"{conf} has no pm.max_children, RAM "
+                            "use unknown", 3)
+                    add_children += int(match.group(1))
+    elif not (pool_dir / "www.conf").exists():
+        add_children = max(1, budget_info["new_pool_max_children"])
+    add_masters = 0 if version in budget_info["version_set"] else 1
+    fpm_budget_gate(m, add_children=add_children,
+                    add_masters=add_masters,
+                    what=f"FPM setup for PHP {version}")
     pool_dir.mkdir(parents=True, exist_ok=True)
     if not m.sandbox:
         pool_dir.chmod(0o755)  # SEC-019 trusted tree
@@ -4765,7 +5399,52 @@ def apply_tune(m, version, max_children=None):
         candidate = Path(ext_dir) / "opcache.so" if ext_dir else None
         if candidate and candidate.exists():
             opcache_so = "opcache.so"
-    content, _ = tune_ini_content(m, version, opcache_so)
+    # SEC-027: never auto-reduce running OPcache; increases and
+    # worker increases must fit the aggregate budget.
+    budget_info = fpm_ram_budget(m)
+    existing_opcache = configured_opcache_mb(
+        m, version if row["kind"] == "managed"
+        else branch_of(version))
+    target_opcache = max(existing_opcache or 0,
+                         budget_info["opcache_mb"])
+    if existing_opcache and \
+            existing_opcache > budget_info["opcache_mb"]:
+        print(f"Keeping configured OPcache {existing_opcache} MiB "
+              f"for PHP {version} (budget share "
+              f"{budget_info['opcache_mb']} MiB); not reducing "
+              "running production config (SEC-027).")
+    if target_opcache < 8:
+        raise ManagerError(
+            "Refusing tune (SEC-027): RAM budget cannot fit even "
+            "8 MiB OPcache; retire/disable an old version first.",
+            3)
+    add_opcache = max(0, target_opcache - (existing_opcache or 0))
+    pool_glob = ((m.prefix(version) / "etc" / "pool.d")
+                 if row["kind"] == "managed" else
+                 m.p(f"/etc/php/{branch_of(version)}/fpm/pool.d"))
+    add_children = 0
+    if max_children:
+        for conf in sorted(pool_glob.glob("*.conf")):
+            try:
+                text = conf.read_text(encoding="utf-8",
+                                      errors="replace")
+            except OSError:
+                raise ManagerError(
+                    f"Refusing tune (SEC-027): unreadable pool "
+                    f"{conf}", 3)
+            match = re.search(r"^pm\.max_children\s*=\s*(\d+)",
+                              text, re.M)
+            if not match:
+                raise ManagerError(
+                    f"Refusing tune (SEC-027): {conf} has no "
+                    "pm.max_children, RAM use unknown", 3)
+            add_children += max(0, max_children - int(match.group(1)))
+    if not m.dry_run:
+        fpm_budget_gate(m, add_children=add_children,
+                        add_opcache_mb=add_opcache,
+                        what=f"tune for PHP {version}")
+    content, _ = tune_ini_content(m, version, opcache_so,
+                                  opcache_mb=target_opcache)
     try:
         for conf_dir in conf_dirs:
             target = conf_dir / "90-php-manager.ini"
@@ -4776,9 +5455,8 @@ def apply_tune(m, version, max_children=None):
                 print(content)
             else:
                 m.write_system_file(target, content)
-        if max_children and row["kind"] == "managed":
-            for conf in sorted((m.prefix(version) / "etc" / "pool.d")
-                               .glob("*.conf")):
+        if max_children:
+            for conf in sorted(pool_glob.glob("*.conf")):
                 backup.snapshot(conf)
                 backup.save()
                 text = conf.read_text(encoding="utf-8", errors="replace")
@@ -5006,6 +5684,7 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         "created_at": datetime.now(timezone.utc).isoformat()}
     journal = m.write_journal(journal)
     m._journal_active = True
+    m._active_tx = tx
 
     def set_phase(phase):
         journal["phase"] = phase
@@ -5050,10 +5729,11 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
             quota_inodes=300000, label="extract PHP")
         if drop and not m.sandbox:
             chown_tree_no_follow(work, user)
-        help_out = m.capture(
-            (["runuser", "-u", user, "--"] if drop and not m.sandbox else [])
-            + ["./configure", "--help"], cwd=source_dir,
-            env=_build_env(work))
+        help_out = run_as_build_user(
+            m, ["./configure", "--help"], cwd=source_dir,
+            env=_build_env(work), budget=budget, work_dir=work,
+            quota_bytes=3 * 1024 ** 3, quota_inodes=400000,
+            label="configure PHP --help", capture=True).stdout
         flags, skipped = [], []
         for flag, required, _ext in CONFIGURE_FLAGS:
             name = flag.split("=")[0]
@@ -5792,12 +6472,30 @@ def install_artifact(m, source, target, digest):
     m._verify_privileged_file(target, digest)
 
 
-def install_pecl(m, version, extension, expected_sha256=None):
-    m.preflight_mutating(need_systemd=True)
+def validate_pecl_request(extension, expected_sha256):
     name, _, pin = extension.partition(":")
-    if not EXT_RE.fullmatch(name) or (pin and not re.fullmatch(
-            r"[0-9][0-9A-Za-z.-]*", pin)):
-        raise ManagerError(f"Invalid PECL extension: {extension}", 2)
+    if not EXT_RE.fullmatch(name) or not pin or not re.fullmatch(
+            r"[0-9][0-9A-Za-z.-]*", pin):
+        raise ManagerError(
+            "PECL install requires an exact version pin "
+            f"(name:version), got {extension!r} (SEC-029)", 2)
+    if not expected_sha256 or not SHA_RE.fullmatch(expected_sha256):
+        raise ManagerError(
+            "PECL install requires --sha256 <64-hex> pinned by "
+            "the operator out-of-band (SEC-029). PECL publishes "
+            "no tarball hash; TLS + size + package.xml MD5 are "
+            "same-origin checks, not a trust anchor.", 2)
+    return name, pin
+
+
+def install_pecl(m, version, extension, expected_sha256=None):
+    # SEC-029: exact version + operator-pinned SHA-256 are
+    # mandatory, validated before any network or mutation.
+    # PECL publishes no tarball hash, so a hash fetched from the
+    # same origin would not be trustworthy; the pin must come
+    # out-of-band (upstream release announcement / source tag).
+    name, pin = validate_pecl_request(extension, expected_sha256)
+    m.preflight_mutating(need_systemd=True)
     validate_version(version)
     row = m.find_installed(version)
     if not row or row["kind"] != "managed":
@@ -5815,29 +6513,18 @@ def install_pecl(m, version, extension, expected_sha256=None):
     return set_extension(m, version, name, True)
 
 
-def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
-    if not pin:
-        request = urllib.request.Request(
-            f"https://pecl.php.net/rest/r/{name.lower()}/stable.txt",
-            headers={"User-Agent": "php-manager/1.0"})
-        with urllib.request.urlopen(request, timeout=30) as response:
-            if not response.geturl().startswith("https://pecl.php.net/"):
-                raise ManagerError("Refusing PECL stable redirect "
-                                   "outside pecl.php.net", 5)
-            pin = response.read(100).decode().strip()
-        if not re.fullmatch(r"[0-9][0-9A-Za-z.-]*", pin):
-            raise ManagerError(f"PECL stable version lookup failed: {pin}")
+def build_pecl_tarball(m, version, name, pin, expected_sha256):
+    if not pin or not expected_sha256 or \
+            not SHA_RE.fullmatch(expected_sha256):
+        raise ManagerError(
+            "PECL build requires exact version + pinned SHA-256 "
+            "(SEC-029)", 2)
     url = f"https://pecl.php.net/get/{name}-{pin}.tgz"
     budget = None
     if not m.sandbox:
         budget = resource_budget(peak_bytes=PECL_PEAK_BYTES)
         if not budget["ok"]:
             raise ManagerError(budget["reason"], 3)
-    if not expected_sha256:
-        print("Warning: PECL tarball has no operator-pinned SHA-256; "
-              "trust anchor is TLS to pecl.php.net + exact size + "
-              "package.xml MD5. The downloaded SHA-256 is recorded "
-              "in the backup manifest.")
     user, drop = build_user()
     if drop and not m.sandbox:
         work = Path(tempfile.mkdtemp(
@@ -5873,7 +6560,8 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
             meta_size = int(meta_root.findtext("r:f", namespaces=ns))
         except (ET.ParseError, TypeError, ValueError):
             raise ManagerError("PECL release metadata invalid", 5)
-        if meta_name.lower() != name.lower() or meta_version != pin \
+        if not meta_name or meta_name.lower() != name.lower() \
+                or meta_version != pin \
                 or meta_size <= 0 or meta_size > 256 * 1024 * 1024:
             raise ManagerError("PECL release metadata mismatch", 5)
         if expected_sha256 and not SHA_RE.fullmatch(expected_sha256):
@@ -5916,22 +6604,22 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
         run_as_build_user(m, [str(phpize)], cwd=source, env=env,
                           budget=budget, work_dir=work,
                           quota_bytes=1024 ** 3, quota_inodes=200000,
-                          label="phpize PECL")
+                          label="phpize PECL", ro_paths=[m.prefix(version)])
         run_as_build_user(
             m, ["./configure", f"--with-php-config={php_config}"],
             cwd=source, env=env, budget=budget, work_dir=work,
             quota_bytes=1024 ** 3, quota_inodes=200000,
-            label="configure PECL")
+            label="configure PECL", ro_paths=[m.prefix(version)])
         # Low-resource default: one job, always.
         run_as_build_user(m, ["make", "-j1"], cwd=source, env=env,
                           budget=budget, work_dir=work,
                           quota_bytes=1024 ** 3, quota_inodes=200000,
-                          label="build PECL")
+                          label="build PECL", ro_paths=[m.prefix(version)])
         stage = work / "stage"
         run_as_build_user(m, ["make", "install", f"INSTALL_ROOT={stage}"],
                           cwd=source, env=env, budget=budget,
                           work_dir=work, quota_bytes=1024 ** 3,
-                          quota_inodes=200000, label="stage PECL")
+                          quota_inodes=200000, label="stage PECL", ro_paths=[m.prefix(version)])
         # Validate the stage, then install only the expected .so.
         problems = scan_stage(stage, m.prefix(version))
         if problems:
@@ -6066,8 +6754,10 @@ def simulate_apt_remove(m, packages, branch):
     names = [pkg["name"] for pkg in packages]
     if m.sandbox:
         return list(packages)
-    result = m.run(["apt-get", "-s", "--no-install-recommends",
-                    "remove", "-y", "--"] + names,
+    require_apt_trust(m, "APT removal")
+    result = m.run(["apt-get", "-s", "--no-install-recommends"]
+                   + APT_SECURITY_OPTIONS + ["remove", "-y", "--"]
+                   + names,
                    check=False, capture=True, env=_apt_env())
     if result.returncode != 0:
         raise ManagerError("APT removal simulation failed; refusing", 3)
@@ -6396,6 +7086,7 @@ def ask_yes(m, key):
 
 
 def interactive(m):
+    m.interactive = True
     if not saved_lang() and not getattr(m, "lang_explicit", False):
         choice = input(m.t("prompt_lang")).strip()
         m.lang = "vi" if choice == "2" else "en"
@@ -6462,7 +7153,12 @@ def interactive(m):
                     set_extension(m, version, ask(m, "ask_extension"),
                                   action == "3")
                 elif action == "5":
-                    install_pecl(m, version, ask(m, "ask_extension"))
+                    extension = ask(m, "ask_extension")
+                    sha = input(
+                        "PECL SHA-256 pin (out-of-band, SEC-029): "
+                    ).strip()
+                    install_pecl(m, version, extension,
+                                 expected_sha256=sha or None)
             elif choice == "7":
                 apply_tune(m, ask(m, "ask_version"))
             elif choice == "8":
@@ -6532,6 +7228,9 @@ def build_parser(lang):
     p = add("plan"); p.add_argument("--version"); p.add_argument("--branch")
     p.add_argument("--json", action="store_true")
     p = add("dependencies"); p.add_argument("--with-nginx", action="store_true")
+    p.add_argument("--confirm-third-party-apt",
+                   help="TRUST-APT-<digest> confirming exact "
+                        "unverified APT sources/hooks (SEC-028)")
     for name in ("install", "upgrade"):
         p = add(name)
         p.add_argument("--version"); p.add_argument("--branch")
@@ -6546,6 +7245,13 @@ def build_parser(lang):
         p.add_argument("--switch-sites", action="store_true",
                        help="switch every direct-socket website")
         p.add_argument("--allow-missing-extensions", action="store_true")
+        p.add_argument("--confirm-third-party-apt",
+                       help="confirm exact unverified APT "
+                            "sources/hooks (SEC-028)")
+        p.add_argument("--allow-unconfined-build", action="store_true",
+                       help="accept polling-only build limits when "
+                            "cgroup enforcement is unavailable "
+                            "(SEC-026)")
     p = add("setup-fpm"); p.add_argument("version")
     p.add_argument("--pools-from")
     p = add("switch-cli"); p.add_argument("version")
@@ -6567,7 +7273,12 @@ def build_parser(lang):
                                                    "disable", "pecl"])
     p.add_argument("version"); p.add_argument("extension", nargs="?")
     p.add_argument("--from-version")
-    p.add_argument("--sha256", help="operator-pinned PECL tarball SHA-256")
+    p.add_argument("--sha256", required=False,
+                   help="operator-pinned PECL tarball SHA-256 "
+                        "(mandatory for pecl, SEC-029)")
+    p.add_argument("--allow-unconfined-build", action="store_true",
+                   help="accept polling-only build limits when "
+                        "cgroup enforcement is unavailable (SEC-026)")
     p = add("tune"); p.add_argument("version")
     p.add_argument("--max-children", type=int)
     p = add("backup"); p.add_argument("--json", action="store_true")
@@ -6581,13 +7292,16 @@ def build_parser(lang):
     p.add_argument("--allow-legacy-backup", action="store_true",
                    help="accept a pre-schema-3 manifest (no host/"
                         "integrity binding)")
+    p.add_argument("--confirm-third-party-apt")
     p = add("recover")
+    p.add_argument("--confirm-third-party-apt")
     p = add("retire"); p.add_argument("version")
     p.add_argument("--policy", choices=["keep", "disable", "remove"],
                    required=True)
     p.add_argument("--confirm")
     p.add_argument("--allow-apt-remove", action="store_true")
     p.add_argument("--mask", action="store_true")
+    p.add_argument("--confirm-third-party-apt")
     p = add("health"); p.add_argument("--json", action="store_true")
     return parser
 
@@ -6615,6 +7329,10 @@ def main(argv=None):
         save_lang(args.lang)
     m = Manager(root=args.root, lang=lang, dry_run=args.dry_run)
     m.lang_explicit = lang_explicit
+    if getattr(args, "confirm_third_party_apt", None):
+        m.apt_trust_token = args.confirm_third_party_apt
+    m.allow_unconfined_build = getattr(
+        args, "allow_unconfined_build", False)
     mutating = args.command in {
         "dependencies", "install", "upgrade", "setup-fpm", "switch-cli",
         "switch-site", "create-site", "switch-worker",
@@ -6660,6 +7378,8 @@ def main(argv=None):
         elif args.command == "dependencies":
             install_dependencies(m, with_nginx=args.with_nginx)
         elif args.command in ("install", "upgrade"):
+            if args.install_deps:
+                require_apt_trust(m, "dependency install")
             release, _ = m.find_release(args.version, args.branch)
             if m.find_installed(release["version"]):
                 print(f"PHP {release['version']} already installed.")
@@ -6729,6 +7449,7 @@ def main(argv=None):
             elif args.action == "pecl":
                 if not args.extension:
                     parser.error("extension name required")
+                validate_pecl_request(args.extension, args.sha256)
                 m.preflight_mutating()
                 with journaled_mutation(m, "pecl"):
                     install_pecl(m, args.version, args.extension,

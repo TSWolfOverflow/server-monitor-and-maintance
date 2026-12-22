@@ -296,3 +296,92 @@ OPcache nhỏ). Full PHP test suite chỉ khi --run-tests tường minh.
   website+database tải nặng đồng thời, nhiều PHP version song
   song dưới cgroup thấp, production/managed hosting thật.
 - Chưa đủ bằng chứng để tuyên bố production-ready.
+
+## Vòng SEC-026..029 (baseline f70124a7, 2026-12-22)
+
+Kiểm toán độc lập trên f70124a7 đúng ở cả 4 mã, và phát hiện thêm
+một lỗi bằng chứng vòng trước: `detect_resources` đọc cgroup ở
+hierarchy root nên scope MemoryMax không hề được nhìn thấy; ma
+trận scope vòng trước từ chối vì MemAvailable host thấp, không
+phải vì cgroup. Đã sửa và ghi nhận thẳng ở đây.
+
+- SEC-026 PASS (code) / BLOCKED (enforcement trên host này):
+  build chạy trong systemd scope `php-manager-build-<tx12>.scope`
+  với MemoryMax sized theo peak×jobs (không phải toàn bộ RAM
+  trống), MemoryHigh 80%, MemorySwapMax=0, CPUQuota=jobs×100%,
+  CPUWeight=10, TasksMax, IOWeight=10, IO bandwidth cap khi
+  resolve được block device, RuntimeMaxSec, KillMode=
+  control-group. Polling giữ làm lớp bổ sung. Enforcement được
+  verify qua cgroup.controllers: host cô lập này không delegate
+  controller (memory/cpu/pids thiếu) nên property set trên unit
+  KHÔNG được kernel enforce (đã chứng minh hog 300 MiB sống
+  trong scope 64M) -> build bị TỪ CHỐI trừ khi operator truyền
+  `--allow-unconfined-build` tường minh. Abort: systemctl stop
+  scope (cgroup kill tới cả con setsid) + killpg. Manager bị
+  SIGKILL: supervisor trong scope poll pid+starttime (kể cả
+  zombie) và giết cây build; recover stop unit derive từ
+  transaction ID trước khi khôi phục. Test thật: SIGKILL manager
+  giữa build giả lập, không còn tiến trình con.
+- SEC-027 PASS: gate ngân sách FPM thật, không còn sàn cấp
+  tượng trưng (remaining không đủ -> 0 worker, từ chối). Đếm
+  mọi version/pool cũ+mới+migration copy, OPcache theo cấu hình
+  thật từng master, pool unreadable/thiếu max_children fail-
+  closed. Gate kép: trần tổng total/2 + MemAvailable sau reserve
+  dịch vụ. setup-fpm/migration/tune tăng worker/OPcache vượt
+  ngân sách bị từ chối trước khi ghi file; tune không bao giờ tự
+  giảm OPcache đang chạy (giữ giá trị cấu hình, in rõ).
+- SEC-028 PASS: APT bên thứ ba/hook CHẶN, không cảnh báo.
+  Findings gồm source non-Ubuntu, scheme file/ftp, trusted=yes,
+  signed-by ngoài keyring Ubuntu, hook Pre/Post-Invoke/
+  Pre-Install-Pkgs (trừ debconf mặc định), DPkg::Tools, Dir::Bin,
+  AllowUnauthenticated, proxy, file không đọc được, cả
+  /etc/apt/apt.conf. Xác nhận bằng token
+  `TRUST-APT-<digest12>` ràng buộc đúng tập findings + nội dung
+  file (thêm repo mới là token cũ hết hiệu lực), qua
+  `--confirm-third-party-apt` hoặc gõ interactively; dry-run in
+  token sẽ cần. Digest ghi vào journal: recover tự xác nhận chỉ
+  khi tập findings không đổi. Host này có sẵn cli.github.com,
+  deb.nodesource.com + 2 hook: retire bị chặn thật, có token thì
+  qua, rollback exact state giữ nguyên.
+- SEC-029 PASS: PECL bắt buộc `name:version` + `--sha256` pin
+  out-of-band, validate trước network/mutation, không còn
+  stable.txt, không escape hatch unpinned. Mọi bước build
+  PHP/PECL (extract/configure/--help/make/test/stage) chạy cô
+  lập: unshare mount+net+pid, allowlist rootfs pivot_root
+  (ro /usr + prefix managed, rw work dir, /etc tối thiểu, dev/
+  proc/tmp mới), drop build uid, no_new_privs. Không network
+  (kể cả localhost), không /home, /var/www, /etc/nginx, backup.
+  Fail-closed khi không unshare được. PECL apcu 5.2.0 pin cứng
+  trong test build thật dưới isolation PASS.
+
+### Bằng chứng vòng này
+
+- Unit: 100/100 PASS (88 cũ + 12 SEC-026..029; 1 test cũ đổi kỳ
+  vọng sàn worker 1 -> 0 theo SEC-027).
+- Sandbox integration: PASS.
+- integration-security.sh: 12/12 PASS (thêm SEC-029 unpinned
+  rejected; PECL pinned build dưới isolation).
+- integration-security2.sh: 13/13 PASS (thêm SEC-028 block thật
+  trên host có repo bên thứ ba; retire+rollback exact 23 package
+  với token xác nhận).
+- integration-low-resource.sh: 8/8 PASS (scope 256M/512M từ chối
+  build; scope 1G/2G/4G được detect đúng limit+CPU; monitor
+  abort hog; isolation sentinel không thấy nginx/home, net
+  unreachable, uid nobody; SIGKILL manager không orphan; website
+  latency ~1ms, 200 sau test).
+
+### BLOCKED / NOT_RUN vòng này
+
+- BLOCKED: kernel cgroup enforcement trên host cô lập này
+  (controller không delegate) và build PHP thật 2GiB/4GiB + đo
+  peak/latency khi build: MemAvailable host dao động
+  ~0.4-1.3 GiB do việc khác đang chạy, không đủ an toàn để build
+  thật mà không ảnh hưởng việc đó; budget/scope detection đã
+  chứng minh, build không bị ép. Cần host/VM 2GiB và 4GiB có
+  cgroup v2 delegate đầy đủ để đóng.
+- NOT_RUN: database tải nặng đồng thời (host không có DB
+  service, chỉ sqlite3), reboot thật, sudo binary thật, SIGKILL
+  ngẫu nhiên/giữa dpkg configure, maintainer-script failure
+  thật, đầy đĩa/inode thật, mất SSH thật, production/managed
+  hosting thật.
+- Chưa đủ bằng chứng để tuyên bố production-ready.

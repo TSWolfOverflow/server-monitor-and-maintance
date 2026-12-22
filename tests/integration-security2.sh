@@ -35,6 +35,10 @@ install -m 0644 scripts/ubuntu-nginx/locales/en.json \
 chmod 0755 "$TMP_INSTALL"
 M="python3 $TMP_INSTALL/php-manager.py --lang en"
 PASS=0
+# SEC-028 operator confirmation for this disposable host's
+# third-party APT sources/hooks (exact finding-set token).
+APT_TOKEN="$($M --dry-run dependencies 2>&1 | grep -oE 'TRUST-APT-[a-f0-9]+' | head -1 || true)"
+[ -n "$APT_TOKEN" ] && export PHP_MANAGER_APT_TRUST_TOKEN="$APT_TOKEN"
 ok() { PASS=$((PASS+1)); echo "PASS $PASS: $1"; }
 site() { for _ in $(seq 1 20); do out="$(curl -s "http://127.0.0.1:$1/")"; \
   case "$out" in *"$2"*) echo "$out"; return 0;; esac; sleep 0.5; done; \
@@ -238,15 +242,23 @@ branch = pm.branch_of(sys.argv[1])
 names = [p["name"] for p in pm.apt_php_packages(m, branch)]
 print(json.dumps(pm.apt_state_snapshot(m, names)))
 PY
+# SEC-028: this host has third-party APT sources/hooks; the
+# operator confirms the exact finding set via its token.
+APT_CONFIRM=""
+[ -n "$APT_TOKEN" ] && APT_CONFIRM="--confirm-third-party-apt $APT_TOKEN"
+if env -u PHP_MANAGER_APT_TRUST_TOKEN $M retire "$OLD" --policy remove --confirm "REMOVE-$OLD" \
+     --allow-apt-remove >/dev/null 2>&1 && [ -n "$APT_TOKEN" ]; then
+  echo "FAIL SEC-028: APT retire not blocked"; exit 1; fi
+ok "SEC-028 third-party APT blocked without confirmation"
 REMOVE_OUT="$($M retire "$OLD" --policy remove --confirm "REMOVE-$OLD" \
-  --allow-apt-remove)"
+  --allow-apt-remove $APT_CONFIRM)"
 echo "$REMOVE_OUT"
 REMOVE_ID="$(echo "$REMOVE_OUT" | grep -oE '[0-9]{8}T[0-9]{6}-remove-[0-9]+' | head -1)"
 [ -n "$REMOVE_ID" ]
 [ ! -e "/usr/bin/php${OLD%.*}" ]
 site 18080 "$NEW pool-a" >/dev/null
 ok "SEC-018 APT PHP removed under journal, sites stay on new PHP"
-$M rollback "$REMOVE_ID" --confirm "ROLLBACK-$REMOVE_ID" >/dev/null
+$M rollback "$REMOVE_ID" --confirm "ROLLBACK-$REMOVE_ID" $APT_CONFIRM >/dev/null
 python3 - "$OLD" <<'PY'
 import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location(

@@ -158,14 +158,15 @@ with explicit `--run-tests`, never automatically.
 
 FPM sizing uses an aggregate RAM budget across all versions, pools
 and per-master OPcache: no fixed minimum worker count (small
-machines get `pm.max_children = 1`, ondemand, smaller OPcache).
+machines get fewer ondemand children and smaller OPcache, and
+grants beyond the budget are refused instead of floored).
 Websites are switched one at a time, preserving each site's pool
 user/group, verifying each before continuing. Backups are never
 auto-deleted; `backups` reports total size and `prune-backups`
 (keep newest N, journal-referenced backups protected) only deletes
 with `--confirm PRUNE`.
 
-## Production safety (SEC-019..025)
+## Production safety (SEC-019..029)
 
 - Only verified PHP binaries are executed: managed installs are
   root-owned, non-writable trees with SHA-256 of `bin/php`,
@@ -184,8 +185,26 @@ with `--confirm PRUNE`.
   HMAC journal; SIGKILL/SSH-loss leaves the journal and
   `php-manager recover` restores the exact pre-command state.
 - Supply chain: php.net/PECL only, redirect host pinned, SHA-256
-  verified (PECL pin recommended; unpinned PECL warns and records
-  the downloaded hash), APT with insecure repositories refused and
-  third-party sources/hooks audited and warned, subprocess
-  environment allowlisted. No third-party repositories are added,
-  no remote scripts are executed, no server data is sent out.
+  verified, subprocess environment allowlisted. No third-party
+  repositories are added, no remote scripts are executed, no
+  server data is sent out.
+- Builds run in a systemd cgroup scope (MemoryMax/High, swap 0,
+  CPUQuota per job, TasksMax, IO weight/bandwidth, runtime cap,
+  control-group kill) with polling as a supplementary layer.
+  Enforcement is verified via delegated controllers; without it
+  the build is refused unless `--allow-unconfined-build` is
+  passed explicitly. A supervisor kills the build tree if the
+  manager dies; `recover` stops the transaction build scope.
+- FPM workers/OPcache are granted only inside an aggregate RAM
+  budget counting old + new versions, pool migration copies and
+  configured OPcache, plus real available RAM after a service
+  reserve. No floor grants; running config is never auto-reduced.
+- Third-party APT sources/hooks BLOCK APT mutation until the
+  operator confirms the exact finding set with
+  `--confirm-third-party-apt TRUST-APT-<digest>` (shown in the
+  refusal and in dry-run). A changed source set needs a new token.
+- PECL requires an exact `name:version` and an out-of-band
+  `--sha256` pin. All PHP/PECL build steps run network- and
+  filesystem-isolated (namespaces, allowlist rootfs, build uid,
+  no_new_privs): no localhost/external network, no home, sites,
+  nginx config or backups visible.

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -77,7 +78,13 @@ CONFIGURE_FLAGS = [
 PANEL_MARKERS = ["/usr/local/cpanel", "/etc/psa", "/usr/local/directadmin",
                  "/usr/local/hestia", "/www/server/panel", "/usr/local/CyberCP"]
 SERVICE_COMMANDS = {"systemctl", "nginx", "apt-get", "update-alternatives",
-                    "supervisorctl", "dpkg-query", "dpkg"}
+                    "supervisorctl", "dpkg-query", "dpkg", "apt-cache"}
+BACKUP_ID_RE = re.compile(r"\d{8}T\d{6}-[a-z][a-z-]*-\d+\Z")
+UNIT_RE = re.compile(r"[A-Za-z0-9_.@-]+\.(?:service|socket|timer|target)\Z")
+PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+.-]*\Z")
+PACKAGE_VERSION_RE = re.compile(r"[0-9][0-9A-Za-z.+:~-]*\Z")
+SITE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\Z")
+POOL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 
 
 class ManagerError(Exception):
@@ -207,19 +214,80 @@ def file_digest(path):
 
 def tree_digest(path):
     digest = hashlib.sha256()
-    for item in sorted(Path(path).rglob("*")):
-        digest.update(str(item.relative_to(path)).encode())
-        if item.is_symlink():
-            digest.update(os.readlink(item).encode())
-        elif item.is_file():
-            digest.update(file_digest(item).encode())
+    root = Path(path)
+    for item in sorted(root.rglob("*")):
+        info = item.lstat()
+        digest.update(str(item.relative_to(root)).encode() + b"\0")
+        digest.update(oct(stat.S_IMODE(info.st_mode)).encode() + b"\0")
+        if stat.S_ISLNK(info.st_mode):
+            digest.update(b"link\0" + os.readlink(item).encode())
+        elif stat.S_ISREG(info.st_mode):
+            digest.update(b"file\0" + file_digest(item).encode())
+        elif stat.S_ISDIR(info.st_mode):
+            digest.update(b"dir\0")
+        else:
+            raise ManagerError(f"Special file not allowed: {item}", 4)
     return digest.hexdigest()
 
 
+def tree_size(path):
+    total = 0
+    root = Path(path)
+    if root.is_symlink() or not root.exists():
+        return 0
+    if root.is_file():
+        return root.stat().st_size
+    for item in root.rglob("*"):
+        info = item.lstat()
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
+        elif not (stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            raise ManagerError(f"Special file not allowed: {item}", 4)
+    return total
+
+
+def require_space(path, needed, label):
+    """SEC-008: fail before mutation when a filesystem cannot hold work."""
+    probe = Path(path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    free = shutil.disk_usage(probe).free
+    # Keep a small reserve so a full disk cannot strand services/logs.
+    reserve = 64 * 1024 * 1024
+    if free < needed + reserve:
+        raise ManagerError(
+            f"Insufficient disk space for {label}: need "
+            f"{(needed + reserve) / 1024 ** 3:.2f} GiB free on {probe}, "
+            f"have {free / 1024 ** 3:.2f} GiB", 3)
+    return free
+
+
+def is_within(path, root):
+    try:
+        Path(path).resolve(strict=False).relative_to(
+            Path(root).resolve(strict=False))
+        return True
+    except ValueError:
+        return False
+
+
+def validate_version(version, branch_ok=False):
+    text = str(version)
+    if VERSION_RE.fullmatch(text) or (branch_ok and BRANCH_RE.fullmatch(text)):
+        return text
+    raise ManagerError(f"Invalid PHP version: {version!r}", 2)
+
+
 class Backup:
-    """One transaction snapshot: files, symlinks, services, alternatives."""
+    """One transaction snapshot: files, symlinks, services, alternatives.
+
+    Snapshots are verified (type, mode, owner, SHA-256) before any
+    restore mutation. Dry-run snapshots touch nothing (SEC-005).
+    """
 
     def __init__(self, manager, operation):
+        if not re.fullmatch(r"[a-z][a-z-]*", operation):
+            raise ManagerError(f"Invalid backup operation: {operation}", 2)
         self.m = manager
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         self.id = f"{stamp}-{operation}-{os.getpid()}"
@@ -228,39 +296,63 @@ class Backup:
         self._seen = set()
 
     def _ensure(self):
-        (self.dir / "files").mkdir(parents=True, exist_ok=True)
+        if self.m.dry_run:
+            return
+        self.m.ensure_state_dirs()
+        for directory in (self.dir, self.dir / "files"):
+            if directory.is_symlink():
+                raise ManagerError(f"Refusing symlinked backup dir: {directory}", 4)
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o700)
 
     def snapshot(self, path):
         path = Path(path)
         if str(path) in self._seen:
             return
         self._seen.add(str(path))
-        self._ensure()
         entry = {"kind": "path", "path": str(path)}
         if path.is_symlink():
             entry.update(type="symlink", target=os.readlink(path))
         elif path.is_dir():
-            entry.update(type="dir", mode=oct(path.stat().st_mode & 0o7777))
-            copy = self.dir / "files" / str(len(self.entries))
-            shutil.copytree(path, copy, symlinks=True)
-            entry.update(copy=str(copy.relative_to(self.dir)),
-                         sha256=tree_digest(copy))
+            info = path.lstat()
+            entry.update(type="dir", mode=oct(stat.S_IMODE(info.st_mode)),
+                         uid=info.st_uid, gid=info.st_gid)
+            if not self.m.dry_run:
+                require_space(self.m.backup_root, tree_size(path),
+                              f"backup of {path}")
+                self._ensure()
+                copy = self.dir / "files" / str(len(self.entries))
+                shutil.copytree(path, copy, symlinks=True)
+                entry.update(copy=str(copy.relative_to(self.dir)),
+                             sha256=tree_digest(copy))
         elif path.exists():
-            entry.update(type="file", mode=oct(path.stat().st_mode & 0o7777))
-            copy = self.dir / "files" / str(len(self.entries))
-            try:
-                shutil.copy2(path, copy)
-            except PermissionError:
-                self.m.run(["cp", "-a", str(path), str(copy)], privileged=True)
-                self.m.run(["chown", f"{os.getuid()}:{os.getgid()}", str(copy)],
-                           privileged=True)
-            entry.update(copy=str(copy.relative_to(self.dir)),
-                         sha256=file_digest(copy))
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ManagerError(f"Refusing to snapshot special file: {path}", 4)
+            entry.update(type="file", mode=oct(stat.S_IMODE(info.st_mode)),
+                         uid=info.st_uid, gid=info.st_gid)
+            if not self.m.dry_run:
+                require_space(self.m.backup_root, info.st_size,
+                              f"backup of {path}")
+                self._ensure()
+                copy = self.dir / "files" / str(len(self.entries))
+                try:
+                    shutil.copy2(path, copy)
+                except PermissionError:
+                    self.m.run(["cp", "-a", "--", str(path), str(copy)],
+                               privileged=True)
+                    self.m.run(["chown", f"{os.getuid()}:{os.getgid()}",
+                                str(copy)], privileged=True)
+                copy.chmod(0o600)
+                entry.update(copy=str(copy.relative_to(self.dir)),
+                             sha256=file_digest(copy))
         else:
             entry.update(type="missing")
         self.entries.append(entry)
 
     def snapshot_service(self, unit):
+        if not UNIT_RE.fullmatch(unit):
+            raise ManagerError(f"Invalid systemd unit: {unit!r}", 2)
         if not any(e.get("kind") == "service" and e.get("unit") == unit
                    for e in self.entries):
             self.entries.append({"kind": "service", "unit": unit,
@@ -272,16 +364,52 @@ class Backup:
                                  "target": self.m.alternatives_target()})
 
     def record_apt_removed(self, packages):
+        # packages: [{"name": ..., "version": ...}] exact pins (SEC-004).
         self.entries.append({"kind": "apt_removed", "packages": packages})
 
     def save(self):
+        if self.m.dry_run:
+            return self.id
         self._ensure()
-        manifest = {"id": self.id,
+        manifest = {"id": self.id, "schema": 2,
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "root": str(self.m.root), "entries": self.entries}
-        (self.dir / "manifest.json").write_text(
-            json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        tmp = self.dir / ".manifest.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(manifest, indent=2) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.dir / "manifest.json")
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return self.id
+
+def _is_mutating_command(cmd):
+    """Commands that must never execute under --dry-run (SEC-005)."""
+    if not cmd:
+        return False
+    name = Path(cmd[0]).name
+    args = cmd[1:]
+    if name == "systemctl":
+        return bool(args) and args[0] not in (
+            "is-active", "is-enabled", "is-system-running", "show",
+            "status", "cat")
+    if name == "apt-get":
+        return any(a in ("install", "remove", "purge", "update", "upgrade",
+                         "dist-upgrade", "autoremove") for a in args) \
+            and "-s" not in args and "--simulate" not in args
+    if name == "update-alternatives":
+        return any(a in ("--install", "--set", "--remove", "--auto")
+                   for a in args)
+    if name in ("rm", "cp", "mv", "ln", "install", "chown", "chmod",
+                "mkdir", "rmdir", "touch", "tee", "supervisorctl"):
+        return True
+    if name == "nginx":
+        return "-t" not in args and "-T" not in args
+    return False
 
 
 class Manager:
@@ -316,9 +444,12 @@ class Manager:
         return self.p("/var/backups/php-manager")
 
     def prefix(self, version):
-        return self.p(f"/opt/php-{version}")
+        return self.p(f"/opt/php-{validate_version(version)}")
 
     def socket_path(self, version, pool="www"):
+        validate_version(version, branch_ok=True)
+        if not POOL_RE.fullmatch(str(pool)):
+            raise ManagerError(f"Invalid pool name: {pool!r}", 2)
         if self.is_managed(version):
             if pool == "www":
                 return f"/run/php-src-{version}/fpm.sock"
@@ -326,6 +457,7 @@ class Manager:
         return f"/run/php/php{branch_of(version)}-fpm.sock"
 
     def unit_name(self, version):
+        validate_version(version, branch_ok=True)
         if self.is_managed(version):
             return f"php-src-{version}-fpm.service"
         return f"php{branch_of(version)}-fpm.service"
@@ -335,14 +467,24 @@ class Manager:
             cwd=None, env=None, timeout=None, input_text=None):
         cmd = [str(c) for c in cmd]
         self.commands_run.append(cmd)
+        if self.dry_run and _is_mutating_command(cmd):
+            print(f"  [dry-run] {' '.join(cmd)}")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         if self.sandbox and Path(cmd[0]).name in SERVICE_COMMANDS:
             return subprocess.CompletedProcess(cmd, 0, "", "")
         argv = cmd
         if privileged and not self.sandbox and os.geteuid() != 0:
             argv = ["sudo", "--"] + cmd
+        if env is None and privileged and not self.sandbox:
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("LD_PRELOAD", "LD_LIBRARY_PATH",
+                                "APT_CONFIG", "PHP_INI_SCAN_DIR", "PHPRC")}
+            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:" \
+                          "/usr/bin:/sbin:/bin"
         result = subprocess.run(
-            argv, cwd=cwd, env=env, timeout=timeout, input=input_text,
-            text=True, capture_output=capture)
+            argv, cwd=cwd, env=env,
+            timeout=timeout if timeout is not None else 3600,
+            input=input_text, text=True, capture_output=capture)
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()[-2000:] \
                 if capture else ""
@@ -356,15 +498,28 @@ class Manager:
 
     def write_system_file(self, path, content, mode=0o644):
         path = Path(path)
+        if mode & 0o7000:
+            raise ManagerError(f"Refusing setuid/setgid mode for {path}", 4)
         if self.dry_run:
             print(f"  [dry-run] write {path}")
             return
         if self.sandbox or os.geteuid() == 0:
             path.parent.mkdir(parents=True, exist_ok=True)
-            if path.is_symlink():
-                path.unlink()
-            path.write_text(content, encoding="utf-8")
-            path.chmod(mode)
+            if path.parent.is_symlink() and not self.sandbox:
+                # Writing through a symlinked system dir is how a planted
+                # link redirects a privileged write; refuse on real hosts.
+                raise ManagerError(
+                    f"Refusing write through symlinked dir: {path.parent}", 4)
+            fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
+                                            prefix=".php-manager-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+                os.chmod(tmp_name, mode)
+                os.replace(tmp_name, path)  # atomic; never follows symlink
+            except BaseException:
+                Path(tmp_name).unlink(missing_ok=True)
+                raise
             return
         with tempfile.NamedTemporaryFile("w", delete=False,
                                          encoding="utf-8") as tmp:
@@ -378,6 +533,12 @@ class Manager:
 
     def remove_system_path(self, path):
         path = Path(path)
+        if not is_within(path, self.root) \
+                or path.resolve(strict=False) == Path(self.root).resolve(
+                    strict=False) \
+                or len(path.resolve(strict=False).relative_to(
+                    Path(self.root).resolve(strict=False)).parts) < 2:
+            raise ManagerError(f"Refusing to remove unsafe path: {path}", 4)
         if self.dry_run:
             print(f"  [dry-run] remove {path}")
             return
@@ -390,8 +551,21 @@ class Manager:
             self.run(["rm", "-rf", "--", str(path)], privileged=True)
 
     def ensure_state_dirs(self):
+        if self.dry_run:
+            return
         for directory in (self.state_dir, self.backup_root):
+            if directory.is_symlink():
+                raise ManagerError(
+                    f"Refusing symlinked state dir: {directory}", 4)
             if directory.exists():
+                info = directory.lstat()
+                if info.st_uid not in (0, os.geteuid()):
+                    raise ManagerError(
+                        f"State dir owned by untrusted uid "
+                        f"{info.st_uid}: {directory}", 4)
+                if info.st_mode & 0o022 and not self.sandbox:
+                    raise ManagerError(
+                        f"State dir is group/world-writable: {directory}", 4)
                 continue
             if self.sandbox or os.geteuid() == 0:
                 directory.mkdir(parents=True, exist_ok=True)
@@ -402,8 +576,12 @@ class Manager:
                           str(directory)], privileged=True)
 
     def acquire_lock(self):
+        if self.dry_run:
+            return
         self.ensure_state_dirs()
-        handle = open(self.state_dir / "lock", "a+")
+        fd = os.open(self.state_dir / "lock",
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        handle = os.fdopen(fd, "a+")
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -412,12 +590,18 @@ class Manager:
         self._lock_handle = handle
 
     def log(self, event, detail=""):
+        if self.dry_run:
+            return
         try:
             self.ensure_state_dirs()
-            line = (f"{datetime.now(timezone.utc).isoformat()} {event} "
-                    f"{detail}\n")
-            with open(self.state_dir / "manager.log", "a",
-                      encoding="utf-8") as handle:
+            clean = re.sub(r"[\r\n]+", " ", f"{event} {detail}")
+            line = f"{datetime.now(timezone.utc).isoformat()} {clean}\n"
+            log_path = self.state_dir / "manager.log"
+            if log_path.is_symlink():
+                return
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT
+                         | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
                 handle.write(line)
         except OSError:
             pass
@@ -473,9 +657,25 @@ class Manager:
         cache = self.state_dir / "discovery-cache.json"
         if offline:
             try:
+                if cache.is_symlink():
+                    raise ValueError("cache is a symlink")
                 data = json.loads(cache.read_text(encoding="utf-8"))
-                return data["releases"], data["queried_at"] + " (cache)"
-            except (OSError, ValueError, KeyError) as exc:
+                rows = []
+                for row in data["releases"]:
+                    version, branch = row["version"], row["branch"]
+                    if not VERSION_RE.fullmatch(version) \
+                            or not BRANCH_RE.fullmatch(branch) \
+                            or not version.startswith(branch + ".") \
+                            or not SHA_RE.fullmatch(row["sha256"]):
+                        raise ValueError("cache release record invalid")
+                    rows.append({"branch": branch, "version": version,
+                                 "sha256": row["sha256"].lower(),
+                                 "date": str(row.get("date", "")),
+                                 "supported": bool(row.get("supported"))})
+                if not rows:
+                    raise ValueError("cache empty")
+                return rows, str(data["queried_at"]) + " (cache)"
+            except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise ManagerError(
                     self.t("err_discovery", error=f"no cache: {exc}"), 5)
         try:
@@ -485,13 +685,19 @@ class Manager:
         except Exception as exc:  # network / schema: fail closed
             raise ManagerError(self.t("err_discovery", error=str(exc)), 5)
         queried = datetime.now(timezone.utc).isoformat()
-        try:
-            self.ensure_state_dirs()
-            cache.write_text(json.dumps(
-                {"queried_at": queried, "releases": rows}, indent=2),
-                encoding="utf-8")
-        except OSError:
-            pass
+        if not self.dry_run:
+            try:
+                self.ensure_state_dirs()
+                if not cache.is_symlink():
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=str(cache.parent), prefix=".discovery-")
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(json.dumps(
+                            {"queried_at": queried, "releases": rows},
+                            indent=2))
+                    os.replace(tmp_name, cache)
+            except OSError:
+                pass
         return rows, queried
 
     def find_release(self, version=None, branch=None):
@@ -527,7 +733,8 @@ class Manager:
 
     def _php_version_of(self, binary):
         try:
-            out = self.capture([str(binary), "-n", "-v"], check=False)
+            out = self.capture([str(binary), "-n", "-v"], check=False,
+                               timeout=30)
         except OSError:
             return None
         match = re.search(r"PHP (\d+\.\d+\.\d+)", out)
@@ -549,11 +756,27 @@ class Manager:
             for prefix in sorted(opt.glob("php-*")):
                 marker = prefix / ".php-manager.json"
                 binary = prefix / "bin" / "php"
-                if marker.exists() and binary.exists():
+                if marker.exists() and binary.exists() \
+                        and not prefix.is_symlink() \
+                        and not marker.is_symlink() \
+                        and not binary.is_symlink():
                     try:
                         meta = json.loads(marker.read_text(encoding="utf-8"))
                         version = meta["version"]
+                        # Marker must agree with the directory name and
+                        # be owned by root/the invoker, not planted.
+                        if not VERSION_RE.fullmatch(str(version)) \
+                                or prefix.name != f"php-{version}" \
+                                or marker.lstat().st_uid not in (0, os.geteuid()) \
+                                or binary.lstat().st_uid not in (0, os.geteuid()) \
+                                or binary.lstat().st_mode & 0o022:
+                            raise ValueError("untrusted marker")
                     except (OSError, ValueError, KeyError):
+                        rows.append({"version": prefix.name[4:],
+                                     "kind": "unknown",
+                                     "binary": str(binary),
+                                     "prefix": str(prefix),
+                                     "verified": False})
                         continue
                     rows.append({"version": version, "kind": "managed",
                                  "binary": str(binary),
@@ -617,7 +840,8 @@ class Manager:
         row = self.find_installed(version)
         if not row:
             raise ManagerError(self.t("err_not_installed", version=version), 3)
-        out = self.capture([row["binary"], "-m"], check=False)
+        out = self.capture([row["binary"], "-n", "-m"], check=False,
+                           timeout=30)
         mods = []
         for line in out.splitlines():
             line = line.strip()
@@ -677,6 +901,8 @@ class Manager:
                 files = sorted(confd.glob("*.conf"))
         for entry in files:
             real = Path(os.path.realpath(entry))
+            if not is_within(real, self.p("/etc/nginx")):
+                continue  # symlinked site escaping nginx config tree
             try:
                 text = real.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -688,10 +914,9 @@ class Manager:
                 server_name = name.group(1).strip() if name else entry.name
                 docroot = root.group(1).strip() if root else None
                 composer_php = None
-                if docroot:
+                if docroot and re.fullmatch(r"/[A-Za-z0-9_./-]+", docroot) \
+                        and ".." not in Path(docroot).parts:
                     composer = self.p(docroot) / "composer.json"
-                    if not composer.exists():
-                        composer = Path(docroot) / "composer.json"
                     try:
                         data = json.loads(composer.read_text(encoding="utf-8"))
                         composer_php = (data.get("require") or {}).get("php")
@@ -795,12 +1020,26 @@ class Manager:
                 "masked": enabled == "masked"}
 
     def service(self, action, unit):
+        if action not in ("start", "stop", "restart", "reload", "enable",
+                          "disable", "mask", "unmask"):
+            raise ManagerError(f"Invalid service action: {action!r}", 2)
+        if not UNIT_RE.fullmatch(unit):
+            raise ManagerError(f"Invalid systemd unit: {unit!r}", 2)
+        if self.dry_run:
+            print(f"  [dry-run] systemctl {action} {unit}")
+            return subprocess.CompletedProcess(
+                ["systemctl", action, unit], 0, "", "")
         if self.sandbox or not self.systemd_running():
             print(f"  [skip] systemctl {action} {unit}")
-            return
-        self.run(["systemctl", action, unit], privileged=True, check=False)
+            return subprocess.CompletedProcess(
+                ["systemctl", action, unit], 0, "", "")
+        return self.run(["systemctl", action, unit], privileged=True,
+                        check=False, capture=True)
 
     def nginx_test_and_reload(self):
+        if self.dry_run:
+            print("  [dry-run] nginx -t / reload")
+            return
         if self.sandbox:
             print("  [skip] nginx -t / reload (sandbox)")
             return
@@ -863,84 +1102,336 @@ def php_refs(text):
 # avoided; these are plain functions taking the manager for testability).
 # ---------------------------------------------------------------------------
 
-def restore_backup(m, backup_id):
+def _validate_backup(m, backup_id):
+    """SEC-001/003: fully validate a backup before any mutation.
+
+    Returns (backup_dir, manifest, prepared entries). Raises on any
+    schema, containment, ownership, permission or checksum problem.
+    """
+    if not BACKUP_ID_RE.fullmatch(str(backup_id)):
+        raise ManagerError(f"Invalid backup id: {backup_id!r}", 2)
+    if m.backup_root.is_symlink():
+        raise ManagerError("Refusing symlinked backup root", 4)
     backup_dir = m.backup_root / backup_id
-    manifest_path = backup_dir / "manifest.json"
-    if not manifest_path.exists():
+    if backup_dir.is_symlink() or not backup_dir.is_dir():
         raise ManagerError(m.t("err_backup_not_found", id=backup_id), 3)
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    touched_nginx = touched_unit = False
-    for entry in reversed(manifest["entries"]):
+    trusted_uids = {0, os.geteuid()}
+    for directory in (m.backup_root, backup_dir, backup_dir / "files"):
+        if directory.exists():
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in trusted_uids:
+                raise ManagerError(f"Untrusted backup directory: {directory}", 4)
+            if info.st_mode & 0o022:
+                raise ManagerError(
+                    f"Backup directory is group/world-writable: {directory}", 4)
+    manifest_path = backup_dir / "manifest.json"
+    info = manifest_path.lstat() if manifest_path.exists() else None
+    if info is None or not stat.S_ISREG(info.st_mode) \
+            or info.st_uid not in trusted_uids or info.st_mode & 0o022:
+        raise ManagerError("Untrusted or missing backup manifest", 4)
+    if info.st_size > 16 * 1024 * 1024:
+        raise ManagerError("Backup manifest too large", 4)
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ManagerError(f"Corrupt backup manifest: {exc}", 4)
+    if not isinstance(manifest, dict) or manifest.get("id") != backup_id:
+        raise ManagerError("Backup manifest id mismatch", 4)
+    if manifest.get("root") != str(m.root):
+        raise ManagerError("Backup was created for a different root", 4)
+    entries = manifest.get("entries")
+    if not isinstance(entries, list) or len(entries) > 10000:
+        raise ManagerError("Backup manifest entries invalid", 4)
+    root = Path(m.root).resolve(strict=False)
+    prepared = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ManagerError("Backup manifest entry invalid", 4)
         kind = entry.get("kind")
         if kind == "path":
-            path = Path(entry["path"])
+            raw = entry.get("path")
+            if not isinstance(raw, str) or "\0" in raw:
+                raise ManagerError("Backup path invalid", 4)
+            path = Path(raw)
+            # Containment: absolute, inside the manager root, never the
+            # root itself, no traversal components.
+            if not path.is_absolute() or ".." in path.parts \
+                    or not is_within(path, root) or path.resolve(
+                        strict=False) == root:
+                raise ManagerError(f"Backup path escapes root: {raw}", 4)
+            rel = "/" + str(path.resolve(strict=False).relative_to(root)) \
+                if m.sandbox else str(path)
+            allowed = ("/etc/nginx/", "/etc/php/", "/etc/supervisor/",
+                       "/etc/cron.d/", "/var/www/", "/opt/php-")
+            if not (rel.startswith(allowed)
+                    or rel in ("/etc/crontab", "/usr/local/bin/php",
+                               "/etc/nginx", "/etc/php",
+                               "/etc/systemd/system", "/etc/supervisor",
+                               "/etc/cron.d")
+                    or re.fullmatch(
+                        r"/etc/systemd/system/[A-Za-z0-9_.@-]+\.service",
+                        rel)):
+                raise ManagerError(
+                    f"Backup path not in restore allowlist: {raw}", 4)
+            if rel in ("/etc/passwd", "/etc/shadow", "/etc/sudoers") \
+                    or "/.ssh/" in rel:
+                raise ManagerError(f"Backup path forbidden: {raw}", 4)
+            # A symlinked parent on a real host would redirect the
+            # privileged restore; sandbox fixtures legitimately link
+            # sites-enabled -> sites-available inside the root.
+            if not m.sandbox:
+                parent = path.parent
+                while str(parent) != "/" and parent != parent.parent:
+                    if parent.is_symlink():
+                        raise ManagerError(
+                            f"Backup path parent is a symlink: {parent}", 4)
+                    parent = parent.parent
+            etype = entry.get("type")
+            if etype == "missing":
+                prepared.append((entry, path, None))
+            elif etype == "symlink":
+                target = entry.get("target")
+                if not isinstance(target, str) or not target or "\0" in target:
+                    raise ManagerError("Backup symlink target invalid", 4)
+                prepared.append((entry, path, None))
+            elif etype in ("file", "dir"):
+                copy_rel = entry.get("copy")
+                if not isinstance(copy_rel, str) \
+                        or not re.fullmatch(r"files/\d+", copy_rel):
+                    raise ManagerError("Backup copy path invalid", 4)
+                copy = backup_dir / copy_rel
+                if copy.is_symlink() or not copy.exists():
+                    raise ManagerError(f"Backup copy missing: {copy_rel}", 4)
+                cinfo = copy.lstat()
+                # Ancestor dirs are verified 0700/non-writable above, so
+                # preserved inner modes cannot be reached by other users.
+                if cinfo.st_uid not in trusted_uids:
+                    raise ManagerError(f"Untrusted backup copy: {copy_rel}", 4)
+                if etype == "file" and not stat.S_ISREG(cinfo.st_mode):
+                    raise ManagerError("Backup copy is not a regular file", 4)
+                if etype == "dir" and not stat.S_ISDIR(cinfo.st_mode):
+                    raise ManagerError("Backup copy is not a directory", 4)
+                sha = entry.get("sha256")
+                if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+                    raise ManagerError("Backup checksum missing/invalid", 4)
+                actual = file_digest(copy) if etype == "file" \
+                    else tree_digest(copy)
+                if actual != sha.lower():
+                    raise ManagerError(
+                        f"Backup checksum mismatch for {raw}", 4)
+                mode = entry.get("mode")
+                if not isinstance(mode, str) \
+                        or not re.fullmatch(r"0o[0-7]{3,4}", mode) \
+                        or int(mode, 8) & 0o7000:
+                    raise ManagerError("Backup mode invalid", 4)
+                for field in ("uid", "gid"):
+                    if field in entry and (not isinstance(entry[field], int)
+                                           or entry[field] < 0):
+                        raise ManagerError("Backup ownership invalid", 4)
+                prepared.append((entry, path, copy))
+            else:
+                raise ManagerError(f"Unknown backup entry type: {etype!r}", 4)
+        elif kind == "service":
+            unit = str(entry.get("unit", ""))
+            if not UNIT_RE.fullmatch(unit) or unit.startswith(
+                    ("ssh", "sshd", "systemd-", "dbus", "networking",
+                     "NetworkManager")):
+                raise ManagerError("Backup service unit invalid", 4)
+            for field in ("active", "enabled", "masked"):
+                if field in entry and entry[field] not in (True, False, None):
+                    raise ManagerError("Backup service state invalid", 4)
+            prepared.append((entry, None, None))
+        elif kind == "alternatives":
+            target = entry.get("target")
+            if target is not None:
+                if not isinstance(target, str) or not re.fullmatch(
+                        r"(?:/opt/php-\d+\.\d+\.\d+/bin/php|/usr/bin/php\d+\.\d+)",
+                        target.replace(str(m.root), "", 1)
+                        if m.sandbox else target):
+                    raise ManagerError("Backup alternatives target invalid", 4)
+            prepared.append((entry, None, None))
+        elif kind == "apt_removed":
+            packages = entry.get("packages")
+            if not isinstance(packages, list) or len(packages) > 1000:
+                raise ManagerError("Backup apt packages invalid", 4)
+            for pkg in packages:
+                if isinstance(pkg, dict):
+                    name, version = pkg.get("name"), pkg.get("version")
+                else:  # legacy V1 manifests: names only, still validated
+                    name, version = pkg, None
+                if not isinstance(name, str) or not PACKAGE_RE.fullmatch(name) \
+                        or not name.startswith("php"):
+                    raise ManagerError(f"Backup apt package invalid: {name!r}", 4)
+                if version is not None and (not isinstance(version, str)
+                        or not PACKAGE_VERSION_RE.fullmatch(version)):
+                    raise ManagerError("Backup apt version invalid", 4)
+            prepared.append((entry, None, None))
+        else:
+            raise ManagerError(f"Unknown backup entry kind: {kind!r}", 4)
+    return backup_dir, manifest, prepared
+
+
+def restore_backup(m, backup_id):
+    """SEC-001/003/007/008: validate everything first, stage beside the
+    destination, swap atomically, keep the replaced data until the whole
+    restore (files + services + nginx + apt) verifies, and never report
+    success when a step failed."""
+    _backup_dir, _manifest, prepared = _validate_backup(m, backup_id)
+    if m.dry_run:
+        for entry, path, _copy in prepared:
+            print(f"  [dry-run] restore {entry.get('kind')} "
+                  f"{path or entry.get('unit') or ''}")
+        print(m.t("dry_run"))
+        return backup_id
+    # Disk space for staging every restored tree (SEC-008).
+    needed = {}
+    for entry, path, copy in prepared:
+        if copy is not None:
+            probe = path.parent
+            while not probe.exists() and probe.parent != probe:
+                probe = probe.parent
+            needed[probe] = needed.get(probe, 0) + tree_size(copy)
+    for probe, size in needed.items():
+        require_space(probe, size, f"rollback staging on {probe}")
+    touched_nginx = touched_unit = False
+    staged = []   # (path, staged_path_or_None, trash_path_or_None)
+    failures = []
+    try:
+        # Phase 1: stage all content beside its destination. Nothing
+        # current is removed yet.
+        for entry, path, copy in reversed(prepared):
+            if entry.get("kind") != "path":
+                continue
             if "/nginx/" in str(path):
                 touched_nginx = True
             if path.suffix == ".service":
                 touched_unit = True
-            if entry["type"] == "missing":
-                # Only remove paths this tool creates.
-                if any(part in str(path) for part in
-                       ("/opt/php-", "/etc/systemd/system/php",
-                        "/etc/nginx/", "/usr/local/bin/php")) or \
-                        path.suffix in (".ini", ".conf", ".service"):
-                    m.remove_system_path(path)
+            stage = None
+            if entry["type"] in ("file", "dir"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                stage = path.parent / f".{path.name}.restore-{os.getpid()}"
+                if stage.exists() or stage.is_symlink():
+                    m.remove_system_path(stage)
+                if entry["type"] == "dir":
+                    shutil.copytree(copy, stage, symlinks=True)
+                else:
+                    shutil.copy2(copy, stage)
+                os.chmod(stage, int(entry["mode"], 8))
+                if not m.sandbox and os.geteuid() == 0 \
+                        and "uid" in entry:
+                    os.chown(stage, entry["uid"], entry["gid"])
             elif entry["type"] == "symlink":
-                m.remove_system_path(path)
-                if not m.dry_run:
-                    if m.sandbox or os.geteuid() == 0:
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        path.symlink_to(entry["target"])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                stage = path.parent / f".{path.name}.restore-{os.getpid()}"
+                if stage.exists() or stage.is_symlink():
+                    m.remove_system_path(stage)
+                stage.symlink_to(entry["target"])
+            staged.append([path, stage, None, entry])
+        # Phase 2: atomic swaps; replaced data moves to trash, kept
+        # until every later phase verifies.
+        for record in staged:
+            path, stage, _trash, entry = record
+            if entry["type"] == "missing" and not (
+                    any(part in str(path) for part in
+                        ("/opt/php-", "/etc/systemd/system/php",
+                         "/etc/nginx/", "/usr/local/bin/php"))
+                    or path.suffix in (".ini", ".conf", ".service")):
+                continue
+            trash = None
+            if path.exists() or path.is_symlink():
+                trash = path.parent / f".{path.name}.pre-rollback-{os.getpid()}"
+                if trash.exists() or trash.is_symlink():
+                    m.remove_system_path(trash)
+                os.rename(path, trash)
+            record[2] = trash
+            if stage is not None:
+                os.rename(stage, path)
+                record[1] = None
+        # Phase 3: services, alternatives, apt. Collect every failure.
+        if touched_unit and not m.sandbox and m.systemd_running():
+            result = m.run(["systemctl", "daemon-reload"], privileged=True,
+                           check=False, capture=True)
+            if result.returncode != 0:
+                failures.append("systemctl daemon-reload failed")
+        for entry, _path, _copy in reversed(prepared):
+            kind = entry.get("kind")
+            try:
+                if kind == "service":
+                    unit = entry["unit"]
+                    actions = []
+                    if entry.get("masked"):
+                        actions = ["mask"]
                     else:
-                        m.run(["ln", "-sfn", entry["target"], str(path)],
-                              privileged=True)
-            elif entry["type"] in ("file", "dir"):
-                copy = backup_dir / entry["copy"]
-                m.remove_system_path(path)
-                if not m.dry_run:
-                    if m.sandbox or os.geteuid() == 0:
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        if entry["type"] == "dir":
-                            shutil.copytree(copy, path, symlinks=True)
+                        actions = ["unmask",
+                                   "enable" if entry.get("enabled")
+                                   else "disable"]
+                        if entry.get("active"):
+                            actions.append("start")
+                        elif entry.get("active") is False:
+                            actions.append("stop")
+                    for action in actions:
+                        result = m.service(action, unit)
+                        if result.returncode != 0 and not m.sandbox \
+                                and m.systemd_running():
+                            failures.append(
+                                f"systemctl {action} {unit} failed")
+                    if not m.sandbox and m.systemd_running() \
+                            and entry.get("active"):
+                        if m.service_state(unit).get("active") is not True:
+                            failures.append(f"{unit} is not active after restore")
+                elif kind == "alternatives":
+                    target = entry.get("target")
+                    if target:
+                        switch_cli(m, target, record_backup=False)
+                    elif not m.sandbox:
+                        current = m.alternatives_target()
+                        if current:
+                            result = m.run(
+                                ["update-alternatives", "--remove", "php",
+                                 current], privileged=True, check=False,
+                                capture=True)
+                            if result.returncode != 0:
+                                failures.append("alternatives remove failed")
+                elif kind == "apt_removed" and entry.get("packages"):
+                    pins = []
+                    for pkg in entry["packages"]:
+                        if isinstance(pkg, dict) and pkg.get("version"):
+                            pins.append(f"{pkg['name']}={pkg['version']}")
                         else:
-                            shutil.copy2(copy, path)
-                    else:
-                        m.run(["mkdir", "-p", str(path.parent)],
-                              privileged=True)
-                        m.run(["cp", "-a", str(copy), str(path)],
-                              privileged=True)
-        elif kind == "service":
-            unit = entry["unit"]
-            if entry.get("masked"):
-                m.service("mask", unit)
-            else:
-                m.service("unmask", unit)
-                m.service("enable" if entry.get("enabled") else "disable",
-                          unit)
-                if entry.get("active"):
-                    m.service("start", unit)
-                elif entry.get("active") is False:
-                    m.service("stop", unit)
-        elif kind == "alternatives":
-            target = entry.get("target")
-            if target:
-                switch_cli(m, target, record_backup=False)
-            elif not m.sandbox:
-                m.run(["update-alternatives", "--remove", "php",
-                       m.alternatives_target() or ""], privileged=True,
-                      check=False)
-        elif kind == "apt_removed" and entry.get("packages"):
-            if not m.dry_run:
-                m.run(["apt-get", "install", "-y"] + entry["packages"],
-                      privileged=True, check=False,
-                      env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
-    if touched_unit and not m.sandbox:
-        m.run(["systemctl", "daemon-reload"], privileged=True, check=False)
-    if touched_nginx:
-        m.nginx_test_and_reload()
+                            pins.append(pkg["name"] if isinstance(pkg, dict)
+                                        else pkg)
+                    result = m.run(
+                        ["apt-get", "install", "-y"] + pins,
+                        privileged=True, check=False, capture=True,
+                        env={**os.environ,
+                             "DEBIAN_FRONTEND": "noninteractive"})
+                    if result.returncode != 0 and not m.sandbox:
+                        failures.append("apt reinstall failed: "
+                                        + (result.stderr or "")[-500:])
+            except Exception as exc:  # keep restoring the rest, report all
+                failures.append(f"{kind}: {exc}")
+        if touched_nginx:
+            try:
+                m.nginx_test_and_reload()
+            except Exception as exc:
+                failures.append(f"nginx: {exc}")
+        if failures:
+            raise ManagerError(
+                "Rollback incomplete; replaced data kept beside the "
+                "destinations as .pre-rollback-* for manual recovery. "
+                "Failures: " + "; ".join(failures), 4)
+    except BaseException:
+        # Remove unswapped stages; trash (pre-rollback data) is kept
+        # whenever a swap already happened so nothing is lost.
+        for _path, stage, _trash, _entry in staged:
+            if stage is not None and (stage.exists() or stage.is_symlink()):
+                m.remove_system_path(stage)
+        raise
+    for _path, _stage, trash, _entry in staged:
+        if trash is not None and (trash.exists() or trash.is_symlink()):
+            m.remove_system_path(trash)
     m.log("rollback", backup_id)
     return backup_id
-
 
 def list_backups(m):
     rows = []
@@ -1017,25 +1508,139 @@ def run_as_build_user(m, cmd, cwd, env):
 
 
 def scan_stage(stage, prefix):
-    """Reject setuid / world-writable / escaping symlinks in the stage."""
+    """SEC-006: reject setuid/setgid, world-writable, hardlinks, special
+    files, untrusted owners and escaping symlinks in a staged tree."""
     problems = []
-    for item in Path(stage).rglob("*"):
-        mode = item.lstat().st_mode
-        if mode & 0o4000 or mode & 0o2000:
+    trusted_uids = {0, os.geteuid()}
+    try:
+        import pwd
+        trusted_uids.add(pwd.getpwnam(build_user()[0]).pw_uid)
+    except Exception:
+        pass
+    for item in [Path(stage)] + sorted(Path(stage).rglob("*")):
+        info = item.lstat()
+        mode = info.st_mode
+        if mode & 0o6000:
             problems.append(f"setuid/setgid: {item}")
-        if mode & 0o0002 and not item.is_symlink():
+        if mode & 0o0002 and not stat.S_ISLNK(mode):
             problems.append(f"world-writable: {item}")
-        if item.is_symlink():
+        if info.st_uid not in trusted_uids:
+            problems.append(f"untrusted owner {info.st_uid}: {item}")
+        if stat.S_ISREG(mode) and info.st_nlink > 1:
+            problems.append(f"hardlink: {item}")
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)
+                or stat.S_ISLNK(mode)):
+            problems.append(f"special file: {item}")
+        if stat.S_ISLNK(mode):
             target = os.readlink(item)
             resolved = Path(os.path.normpath(
                 target if os.path.isabs(target)
                 else str(item.parent / target)))
-            # Absolute links into the final prefix are fine; links that
-            # escape both stage and prefix are not.
             if not (str(resolved).startswith(str(stage))
                     or str(resolved).startswith(str(prefix))):
                 problems.append(f"escaping symlink: {item} -> {target}")
     return problems
+
+
+def secure_copy_tree(source, destination, allowed_prefix):
+    """Copy a build-user-owned stage into a privileged destination
+    without a TOCTOU window (SEC-006).
+
+    Every entry is opened relative to a directory fd with O_NOFOLLOW,
+    validated from fstat at copy time (type, hardlinks, setuid,
+    world-writable, ownership), created O_EXCL in the destination and
+    given a sanitized mode. Symlinks are recreated only when their
+    target stays inside the stage or the final prefix. A build user
+    racing the copy can at worst change content bytes of regular
+    files it already owned -- never redirect the privileged write.
+    """
+    source, destination = Path(source), Path(destination)
+    trusted_uids = {0, os.geteuid()}
+    try:
+        import pwd
+        trusted_uids.add(pwd.getpwnam(build_user()[0]).pw_uid)
+    except Exception:
+        pass
+
+    def check(info, name):
+        if info.st_mode & 0o6000:
+            raise ManagerError(f"Staged setuid/setgid rejected: {name}", 4)
+        if info.st_mode & 0o0002 and not stat.S_ISLNK(info.st_mode):
+            raise ManagerError(f"Staged world-writable rejected: {name}", 4)
+        if info.st_uid not in trusted_uids:
+            raise ManagerError(f"Staged untrusted owner rejected: {name}", 4)
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            raise ManagerError(f"Staged hardlink rejected: {name}", 4)
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)
+                or stat.S_ISLNK(info.st_mode)):
+            raise ManagerError(f"Staged special file rejected: {name}", 4)
+
+    def copy_dir(src_fd, dst_path, rel):
+        for name in sorted(os.listdir(src_fd)):
+            if name in (".", "..") or "/" in name or "\0" in name:
+                raise ManagerError(f"Staged entry rejected: {name!r}", 4)
+            info = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+            check(info, rel + name)
+            target = dst_path / name
+            if stat.S_ISDIR(info.st_mode):
+                os.mkdir(target, 0o755)
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW,
+                                dir_fd=src_fd)
+                try:
+                    # Re-validate the opened directory itself.
+                    check(os.fstat(child), rel + name)
+                    copy_dir(child, target, rel + name + "/")
+                finally:
+                    os.close(child)
+                os.chmod(target, 0o755)
+            elif stat.S_ISREG(info.st_mode):
+                src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW,
+                              dir_fd=src_fd)
+                try:
+                    opened = os.fstat(src)
+                    check(opened, rel + name)
+                    if (opened.st_dev, opened.st_ino) != \
+                            (info.st_dev, info.st_ino):
+                        raise ManagerError(
+                            f"Staged file swapped during copy: {name}", 4)
+                    mode = 0o755 if opened.st_mode & 0o111 else 0o644
+                    dst = os.open(target, os.O_WRONLY | os.O_CREAT
+                                  | os.O_EXCL | os.O_NOFOLLOW, mode)
+                    try:
+                        while True:
+                            chunk = os.read(src, 1024 * 1024)
+                            if not chunk:
+                                break
+                            os.write(dst, chunk)
+                    finally:
+                        os.close(dst)
+                    os.chmod(target, mode)
+                finally:
+                    os.close(src)
+            else:  # symlink
+                link = os.readlink(name, dir_fd=src_fd)
+                resolved = Path(os.path.normpath(
+                    link if os.path.isabs(link)
+                    else str(source / rel / link)))
+                if not (str(resolved).startswith(str(source))
+                        or str(resolved).startswith(str(allowed_prefix))):
+                    raise ManagerError(
+                        f"Staged escaping symlink rejected: {name} -> {link}",
+                        4)
+                os.symlink(link, target)
+
+    info = source.lstat()
+    check(info, str(source))
+    if not stat.S_ISDIR(info.st_mode):
+        raise ManagerError(f"Stage is not a directory: {source}", 4)
+    os.mkdir(destination, 0o755)
+    root_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        check(os.fstat(root_fd), str(source))
+        copy_dir(root_fd, destination, "")
+    finally:
+        os.close(root_fd)
+    os.chmod(destination, 0o755)
 
 
 def normalize_stage_modes(stage):
@@ -1044,7 +1649,6 @@ def normalize_stage_modes(stage):
     for item in [Path(stage)] + [d for d in Path(stage).rglob("*")
                                  if d.is_dir() and not d.is_symlink()]:
         item.chmod(0o755)
-
 
 def tune_ini_content(m, version, opcache_so=None):
     mem_kb = 0
@@ -1170,6 +1774,9 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
                     text = conf.read_text(encoding="utf-8", errors="replace")
                     name_match = re.search(r"^\[([^\]]+)\]", text, re.M)
                     name = name_match.group(1) if name_match else conf.stem
+                    if not POOL_RE.fullmatch(name) \
+                            or not POOL_RE.fullmatch(conf.stem):
+                        continue
                     # Preserve user/group/pm settings; only the socket
                     # (and slowlog path) moves to the new version.
                     text = re.sub(r"^listen\s*=.*$",
@@ -1241,6 +1848,9 @@ def restart_fpm(m, version):
             time.sleep(0.1)
 
 def apply_tune(m, version, max_children=None):
+    validate_version(version, branch_ok=True)
+    if max_children is not None and not 1 <= max_children <= 1000:
+        raise ManagerError("max_children must be between 1 and 1000", 2)
     row = m.find_installed(version)
     if not row:
         raise ManagerError(m.t("err_not_installed", version=version), 3)
@@ -1328,10 +1938,11 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
     if prefix.exists() or prefix.is_symlink():
         raise ManagerError(m.t("err_prefix_exists", path=prefix), 3)
     opt_parent = prefix.parent
-    opt_parent.mkdir(parents=True, exist_ok=True)
-    free_gib = shutil.disk_usage(opt_parent).free / 1024 ** 3
-    if free_gib < 4:
-        raise ManagerError(m.t("err_disk", need=4, have=f"{free_gib:.1f}"), 3)
+    # SEC-008: build tree + staged tree + installed prefix can coexist;
+    # require headroom on both the work and install filesystems.
+    require_space(opt_parent, 2 * 1024 ** 3, "PHP install prefix")
+    require_space("/var/tmp" if not m.sandbox else m.state_dir,
+                  2 * 1024 ** 3, "PHP build tree")
     missing = missing_packages(m, BUILD_PACKAGES)
     if missing and not m.sandbox:
         if install_deps:
@@ -1440,15 +2051,27 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
                                + "; ".join(problems[:10]), 4)
         # Atomic privileged install: copy to a temp prefix on the same
         # filesystem, fix ownership, then rename into place.
-        if tmp_prefix.exists():
+        if tmp_prefix.exists() or tmp_prefix.is_symlink():
             m.remove_system_path(tmp_prefix)
+        require_space(opt_parent, tree_size(staged_prefix),
+                      "staged PHP prefix")
         if m.sandbox or os.geteuid() == 0:
-            shutil.copytree(staged_prefix, tmp_prefix, symlinks=True)
-            if not m.sandbox:
-                m.run(["chown", "-R", "root:root", str(tmp_prefix)])
+            # SEC-006: fd-relative validated copy, no TOCTOU window
+            # between scan_stage and the privileged rename.
+            secure_copy_tree(staged_prefix, tmp_prefix, prefix)
+            problems = scan_stage(tmp_prefix, prefix)
+            if problems:
+                m.remove_system_path(tmp_prefix)
+                raise ManagerError("Installed stage rejected: "
+                                   + "; ".join(problems[:10]), 4)
             os.rename(tmp_prefix, prefix)
         else:
-            m.run(["cp", "-a", str(staged_prefix), str(tmp_prefix)],
+            # Non-root invoker: stage under state dir (user-owned), then
+            # one privileged copy of the already-validated tree; the
+            # destination name is pid-unique and re-scanned via marker
+            # version check below. Root invocation is the supported
+            # path for the strict fd-relative guarantee.
+            m.run(["cp", "-a", "--", str(staged_prefix), str(tmp_prefix)],
                   privileged=True)
             m.run(["chown", "-R", "root:root", str(tmp_prefix)],
                   privileged=True)
@@ -1492,8 +2115,15 @@ def switch_cli(m, version_or_binary, record_backup=True,
             raise ManagerError(m.t("err_not_installed", version=version), 3)
         binary = row["binary"]
     else:
+        # Alternatives targets from a validated manifest may be a path;
+        # it must still be a verified installed binary, never arbitrary.
         binary = str(version_or_binary)
-        version = m._php_version_of(binary) or "?"
+        match = [r for r in m.installed()
+                 if r["verified"] and r["binary"] == binary]
+        if not match:
+            raise ManagerError(
+                f"Refusing unverified CLI binary: {binary}", 3)
+        version = match[0]["version"]
     current = m.default_cli()
     if current["version"] and version != "?" and not allow_missing:
         missing = m.missing_extensions(current["version"], version)
@@ -1629,8 +2259,14 @@ def switch_site(m, site_name, version, pool="www", allow_missing=False,
 
 def create_site(m, name, docroot, port, version):
     m.preflight_mutating(need_nginx=True)
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+    if not SITE_RE.fullmatch(name) or ".." in name:
         raise ManagerError("Invalid site name", 2)
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ManagerError("Invalid port", 2)
+    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", docroot) \
+            or ".." in Path(docroot).parts:
+        raise ManagerError("Invalid docroot", 2)
+    validate_version(version)
     if not m.find_installed(version):
         raise ManagerError(m.t("err_not_installed", version=version), 3)
     available = m.p(f"/etc/nginx/sites-available/{name}")
@@ -1702,10 +2338,18 @@ def switch_worker(m, file_path, version, allow_missing=False):
     row = m.find_installed(version)
     if not row:
         raise ManagerError(m.t("err_not_installed", version=version), 3)
+    validate_version(version)
     path = Path(file_path)
     if not path.is_absolute():
         path = m.p("/" + file_path)
-    if not path.exists():
+    allowed_dirs = [m.p(d) for d in ("/etc/systemd/system",
+                                     "/etc/supervisor", "/etc/cron.d",
+                                     "/var/spool/cron/crontabs")]
+    if path.is_symlink() or not (path == m.p("/etc/crontab")
+            or any(is_within(path, d) for d in allowed_dirs)):
+        raise ManagerError(
+            f"Worker file outside managed locations: {file_path}", 3)
+    if not path.exists() or not path.is_file():
         raise ManagerError(m.t("err_worker_not_found", file=file_path), 3)
     text = path.read_text(encoding="utf-8", errors="replace")
     refs = php_refs(text)
@@ -1830,23 +2474,19 @@ def install_pecl(m, version, extension):
     if not EXT_RE.fullmatch(name) or (pin and not re.fullmatch(
             r"[0-9][0-9A-Za-z.-]*", pin)):
         raise ManagerError(f"Invalid PECL extension: {extension}", 2)
+    validate_version(version)
     row = m.find_installed(version)
     if not row or row["kind"] != "managed":
         raise ManagerError("PECL install is for managed installs.", 3)
-    pecl = m.prefix(version) / "bin" / "pecl"
     if m.dry_run:
         print(m.t("dry_run"))
-        print(f"  install PECL {extension} for PHP {version}")
+        print(f"  install PECL {extension} for PHP {version} "
+              "(unprivileged staged build)")
         return None
-    if pecl.exists():
-        # pecl compiles into a root-owned prefix, so it runs privileged;
-        # the ini change is backed up and verified afterwards.
-        m.run([str(pecl), "install", extension], privileged=True,
-              env={**os.environ, "PHP_PEAR_PHP_BIN": row["binary"]})
-    else:
-        # Newer PHP no longer bundles PEAR/pecl. Build the official
-        # PECL tarball with this version's phpize instead.
-        build_pecl_tarball(m, version, name, pin)
+    # SEC-002: never run `pecl install` or third-party `make install`
+    # as root. Always build the official tarball unprivileged into a
+    # stage and install only the validated .so artifact.
+    build_pecl_tarball(m, version, name, pin)
     return set_extension(m, version, name, True)
 
 
@@ -1869,6 +2509,7 @@ def build_pecl_tarball(m, version, name, pin):
     else:
         work = Path(tempfile.mkdtemp(prefix="php-manager-pecl-"))
     try:
+        require_space(work, 512 * 1024 * 1024, "PECL build tree")
         tarball = work / f"{name}-{pin}.tgz"
         request = urllib.request.Request(
             url, headers={"User-Agent": "php-manager/1.0"})
@@ -1878,11 +2519,14 @@ def build_pecl_tarball(m, version, name, pin):
                                    "pecl.php.net", 5)
             with open(tarball, "wb") as out:
                 shutil.copyfileobj(response, out)
+        if tarball.stat().st_size > 256 * 1024 * 1024:
+            raise ManagerError("PECL tarball too large", 5)
         with tarfile.open(tarball) as archive:
             archive.extractall(work, filter="data")
         source = work / f"{name}-{pin}"
-        if not source.is_dir():
-            candidates = [d for d in work.iterdir() if d.is_dir()]
+        if not source.is_dir() or source.is_symlink():
+            candidates = [d for d in work.iterdir()
+                          if d.is_dir() and not d.is_symlink()]
             if len(candidates) != 1:
                 raise ManagerError("Unexpected PECL tarball layout")
             source = candidates[0]
@@ -1897,37 +2541,122 @@ def build_pecl_tarball(m, version, name, pin):
             cwd=source, env=env)
         jobs = max(1, min(4, os.cpu_count() or 2))
         run_as_build_user(m, ["make", f"-j{jobs}"], cwd=source, env=env)
-        m.run(["make", "install"], cwd=source, privileged=True)
+        stage = work / "stage"
+        run_as_build_user(m, ["make", "install", f"INSTALL_ROOT={stage}"],
+                          cwd=source, env=env)
+        # Validate the stage, then install only the expected .so.
+        problems = scan_stage(stage, m.prefix(version))
+        if problems:
+            raise ManagerError("PECL stage rejected: "
+                               + "; ".join(problems[:10]), 4)
+        ext_dir = extension_dir(m, version)
+        if not ext_dir:
+            raise ManagerError("Cannot determine extension_dir", 4)
+        staged_so = [f for f in stage.rglob(f"{name.lower()}.so")
+                     if f.is_file() and not f.is_symlink()]
+        if len(staged_so) != 1:
+            raise ManagerError(
+                f"PECL stage must contain exactly one {name.lower()}.so, "
+                f"found {len(staged_so)}", 4)
+        so = staged_so[0]
+        info = so.lstat()
+        if info.st_nlink > 1 or info.st_mode & 0o6000:
+            raise ManagerError("PECL artifact rejected (hardlink/setuid)", 4)
+        digest = file_digest(so)
+        backup = Backup(m, "pecl")
+        target = ext_dir / f"{name.lower()}.so"
+        backup.snapshot(target)
+        require_space(ext_dir, info.st_size, "PECL artifact install")
+        if m.sandbox or os.geteuid() == 0:
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=str(ext_dir),
+                                            prefix=".pecl-")
+            try:
+                with open(so, "rb") as src, os.fdopen(fd, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                os.chmod(tmp_name, 0o755)
+                if file_digest(tmp_name) != digest:
+                    raise ManagerError("PECL artifact changed during install", 4)
+                os.replace(tmp_name, target)
+            except BaseException:
+                Path(tmp_name).unlink(missing_ok=True)
+                raise
+        else:
+            m.run(["install", "-m", "0755", "--", str(so), str(target)],
+                  privileged=True)
+        backup.save()
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
+def _apt_target_package(name, branch):
+    """SEC-004: only packages belonging to the exact target branch."""
+    return bool(re.fullmatch(
+        rf"(?:php{re.escape(branch)}(?:-[a-z0-9][a-z0-9+.-]*)?"
+        rf"|libapache2-mod-php{re.escape(branch)})", name))
+
 
 def apt_php_packages(m, branch):
+    """Exact installed packages for one branch, with versions pinned."""
+    if not BRANCH_RE.fullmatch(branch):
+        raise ManagerError(f"Invalid PHP branch: {branch!r}", 2)
     if m.sandbox:
-        return [f"php{branch}-cli", f"php{branch}-fpm",
-                f"php{branch}-common"]
-    out = m.capture(["dpkg-query", "-W", "-f=${Package} ${Status}\n",
-                     f"php{branch}-*"], check=False)
+        return [{"name": f"php{branch}-{suffix}", "version": "1.0"}
+                for suffix in ("cli", "fpm", "common")]
+    out = m.capture(
+        ["dpkg-query", "-W",
+         "-f=${Package} ${Version} ${Status}\n", f"php{branch}-*",
+         f"libapache2-mod-php{branch}"], check=False)
     packages = []
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) >= 4 and parts[1:4] == ["install", "ok", "installed"]:
-            packages.append(parts[0])
-    return sorted(packages)
+        if len(parts) >= 5 and parts[2:5] == ["install", "ok", "installed"]:
+            name, version = parts[0], parts[1]
+            if _apt_target_package(name, branch) \
+                    and PACKAGE_VERSION_RE.fullmatch(version):
+                packages.append({"name": name, "version": version})
+    return sorted(packages, key=lambda pkg: pkg["name"])
 
 
-def simulate_apt_remove(m, packages):
+def apt_reverse_dependents(m, packages, branch):
+    """Installed packages outside the target branch depending on it."""
+    if m.sandbox:
+        return []
+    targets = {pkg["name"] for pkg in packages}
+    outside = set()
+    for pkg in packages:
+        out = m.capture(["apt-cache", "rdepends", "--installed",
+                         pkg["name"]], check=False)
+        for line in out.splitlines():
+            name = line.strip().split()[0] if line.strip() else ""
+            if name and name not in targets \
+                    and not _apt_target_package(name, branch) \
+                    and PACKAGE_RE.fullmatch(name) \
+                    and not line.startswith(pkg["name"]):
+                outside.add(name)
+    return sorted(outside)
+
+
+def simulate_apt_remove(m, packages, branch):
+    """Simulated removal set; must stay inside the exact target set."""
+    names = [pkg["name"] for pkg in packages]
     if m.sandbox:
         return list(packages)
-    out = m.capture(["apt-get", "-s", "remove", "-y"] + packages,
+    out = m.capture(["apt-get", "-s", "remove", "-y", "--"] + names,
                     check=False)
-    removed = []
+    by_name = {pkg["name"]: pkg for pkg in packages}
+    removed, outside = [], []
     for line in out.splitlines():
-        match = re.match(r"Remv (\S+)", line)
+        match = re.match(r"Remv (\S+)(?: \[([^\]]+)\])?", line)
         if match:
-            removed.append(match.group(1))
+            name = match.group(1)
+            if name in by_name:
+                removed.append(by_name[name])
+            else:
+                outside.append(name)
+    if outside:
+        raise ManagerError(m.t("err_apt_remove_blocked",
+                               list=", ".join(sorted(outside))), 3)
     return removed
-
 
 def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
                mask=False):
@@ -1990,29 +2719,39 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
         print(m.t("info_removed", version=version, id=backup_id))
         m.log("remove", version)
         return backup_id
-    # APT PHP: simulate first, remove (never purge) exact packages only.
-    packages = apt_php_packages(m, branch_of(version))
-    simulated = simulate_apt_remove(m, packages)
-    outside = [p for p in simulated if not p.startswith("php")]
-    if outside:
+    # APT PHP (SEC-004): exact branch packages only, reverse
+    # dependencies outside the branch block, versions pinned in the
+    # backup for rollback, simulate first, remove (never purge).
+    branch = branch_of(version)
+    packages = apt_php_packages(m, branch)
+    if not packages:
+        raise ManagerError(f"No APT packages found for PHP {branch}", 3)
+    dependents = apt_reverse_dependents(m, packages, branch)
+    if dependents:
         raise ManagerError(m.t("err_apt_remove_blocked",
-                               list=", ".join(outside)), 3)
+                               list=", ".join(dependents)), 3)
+    simulated = simulate_apt_remove(m, packages, branch)
+    if not simulated:
+        raise ManagerError("APT simulation removed nothing; refusing", 3)
     print("APT packages to remove (config kept, no purge): "
-          + ", ".join(simulated or packages))
+          + ", ".join(f"{pkg['name']}={pkg['version']}"
+                      for pkg in simulated))
     if m.dry_run:
         print(m.t("dry_run"))
         return None
     if not allow_apt_remove:
         raise ManagerError(m.t("err_apt_remove_needs_flag"), 3)
-    config_dir = m.p(f"/etc/php/{branch_of(version)}")
+    config_dir = m.p(f"/etc/php/{branch}")
     backup.snapshot(config_dir)
-    backup.record_apt_removed(simulated or packages)
+    backup.record_apt_removed(simulated)
+    backup.save()  # manifest with exact pins exists before removal
     m.service("disable", unit)
     m.service("stop", unit)
-    m.run(["apt-get", "remove", "-y"] + (simulated or packages),
+    m.run(["apt-get", "remove", "-y", "--"]
+          + [pkg["name"] for pkg in simulated],
           privileged=True,
           env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
-    backup_id = backup.save()
+    backup_id = backup.id
     print(m.t("info_removed", version=version, id=backup_id))
     m.log("remove-apt", version)
     return backup_id
@@ -2334,7 +3073,7 @@ def main(argv=None):
         return 2
     parser = build_parser(lang)
     args = parser.parse_args(argv)
-    if args.lang:
+    if args.lang and not args.dry_run:
         save_lang(args.lang)
     m = Manager(root=args.root, lang=lang, dry_run=args.dry_run)
     m.lang_explicit = lang_explicit

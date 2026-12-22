@@ -261,8 +261,10 @@ class RetireTest(unittest.TestCase):
     def test_apt_remove_simulation_guard(self):
         m = self.fx.m
         packages = pm.apt_php_packages(m, "8.3")
-        self.assertTrue(all(p.startswith("php8.3") for p in packages))
-        self.assertEqual(pm.simulate_apt_remove(m, packages), packages)
+        self.assertTrue(all(p["name"].startswith("php8.3")
+                            and p["version"] for p in packages))
+        self.assertEqual(pm.simulate_apt_remove(m, packages, "8.3"),
+                         packages)
 
 
 class TuneExtensionTest(unittest.TestCase):

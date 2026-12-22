@@ -6,17 +6,34 @@ set -euo pipefail
 [ "${PHP_MANAGER_INTEGRATION:-}" = "1" ] || {
   echo "Refusing: set PHP_MANAGER_INTEGRATION=1 on a disposable host"; exit 2; }
 [ "$(id -u)" = "0" ] || { echo "Must run as root"; exit 2; }
+[ -f /etc/php-manager-integration-host ] || {
+  echo "Refusing: missing disposable-host marker /etc/php-manager-integration-host"
+  echo "Create it only on a throwaway test machine, never production."
+  exit 2; }
 OLD="${OLD:-8.3.6}"; NEW="${NEW:?set NEW=<managed php version>}"
 cd "$(dirname "$0")/.."
-# Install a world-readable copy like a real deployment, so the
-# non-root refusal/dry-run checks exercise the actual CLI.
-install -d -m 0755 /usr/local/lib/php-manager/locales
+# SEC-024: test copy lives in a temp dir, test user is removed by
+# trap, and no sudoers entry is ever created. Nothing this script
+# creates may survive it, pass or fail.
+TMP_INSTALL="$(mktemp -d)"
+CREATED_USER=0
+cleanup() {
+  rm -rf "$TMP_INSTALL"
+  rm -f /tmp/sec-apt-before.json
+  if [ "$CREATED_USER" = "1" ]; then
+    userdel -r sec-sudo >/dev/null 2>&1 || true
+  fi
+  rm -f /etc/sudoers.d/sec-sudo
+}
+trap cleanup EXIT
+install -d -m 0755 "$TMP_INSTALL/locales"
 install -m 0755 scripts/ubuntu-nginx/php-manager.py \
-  /usr/local/lib/php-manager/php-manager.py
+  "$TMP_INSTALL/php-manager.py"
 install -m 0644 scripts/ubuntu-nginx/locales/en.json \
   scripts/ubuntu-nginx/locales/vi.json \
-  /usr/local/lib/php-manager/locales/
-M="python3 /usr/local/lib/php-manager/php-manager.py --lang en"
+  "$TMP_INSTALL/locales/"
+chmod 0755 "$TMP_INSTALL"
+M="python3 $TMP_INSTALL/php-manager.py --lang en"
 PASS=0
 ok() { PASS=$((PASS+1)); echo "PASS $PASS: $1"; }
 site() { for _ in $(seq 1 20); do out="$(curl -s "http://127.0.0.1:$1/")"; \
@@ -34,9 +51,13 @@ $M health >/dev/null
 ok "baseline multi-pool sites/sockets/health on managed PHP"
 
 # SEC-015: direct non-root mutation refused; whole-process sudo works.
-id sec-sudo >/dev/null 2>&1 || useradd -m -s /bin/bash sec-sudo
-echo "sec-sudo ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/sec-sudo
-chmod 0440 /etc/sudoers.d/sec-sudo
+if id sec-sudo >/dev/null 2>&1; then
+  echo "Refusing: sec-sudo already exists; not touching it"; exit 1
+fi
+useradd -m -s /bin/bash sec-sudo
+CREATED_USER=1
+# No sudoers entry: the sudo-mode check below simulates euid0 +
+# SUDO_USER directly, so a passwordless-sudo grant is unnecessary residue.
 if runuser -u sec-sudo -- $M tune "$NEW" >/dev/null 2>&1; then
   echo "FAIL non-root mutation accepted"; exit 1; fi
 # This container sets NoNewPrivileges, so the sudo binary itself
@@ -253,4 +274,10 @@ $M health >/dev/null
 [ ! -e /var/lib/php-manager/rollback-journal.json ]
 ok "restart persistence: enabled units, pools, worker, health"
 
+cleanup
+trap - EXIT
+id sec-sudo >/dev/null 2>&1 && { echo "FAIL residue: sec-sudo user"; exit 1; }
+[ ! -e /etc/sudoers.d/sec-sudo ] || { echo "FAIL residue: sudoers"; exit 1; }
+[ ! -e /tmp/sec-apt-before.json ] || { echo "FAIL residue: tmp json"; exit 1; }
+ok "SEC-024 no test user/sudoers/tmp residue"
 echo "ALL SEC-015..018 INTEGRATION CHECKS PASSED ($PASS)"

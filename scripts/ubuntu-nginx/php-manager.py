@@ -9,6 +9,7 @@ explicit, checks consumers and extension parity, backs up first and
 rolls back on failure.
 """
 import argparse
+import contextlib
 import base64
 import fcntl
 import hashlib
@@ -18,6 +19,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -371,6 +373,185 @@ def require_space_many(items):
                 f"GiB free on {slot['probe']}, have "
                 f"{free / 1024 ** 3:.2f} GiB", 3)
     return by_device
+
+# -- Low-resource budget (default mode, not an opt-in) ----------------
+# Production safety order: server safety > service stability > PHP
+# update > update speed. Builds therefore default to one job, run at
+# low CPU/IO priority inside a monitored process group, and are
+# refused up front when the machine cannot build without endangering
+# running services. We never create swap, tune the kernel, or stop
+# websites/databases to make room.
+MIB = 1024 * 1024
+BUILD_PEAK_BYTES = 640 * MIB       # conservative cc1 peak, PHP -O2
+PECL_PEAK_BYTES = 512 * MIB
+SERVICE_RESERVE_MIN = 256 * MIB    # keep for OS + running services
+DISK_RESERVE_MIN = 256 * MIB
+
+
+def _read_int_file(path):
+    try:
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if text in ("max", ""):
+        return None
+    try:
+        return int(text.split()[0])
+    except ValueError:
+        return None
+
+
+def detect_resources(root="/"):
+    """CPU/RAM/swap/cgroup/load snapshot. `root` is injectable so
+    unit tests can feed fixture /proc + cgroup trees."""
+    root = Path(root)
+    mem = {}
+    try:
+        for line in (root / "proc/meminfo").read_text(
+                encoding="utf-8").splitlines():
+            if ":" in line:
+                key, value = line.split(":", 1)
+                parts = value.split()
+                if parts and parts[0].isdigit():
+                    mem[key.strip()] = int(parts[0]) * 1024
+    except OSError:
+        pass
+    try:
+        affinity = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        affinity = os.cpu_count() or 1
+    cgroup = root / "sys/fs/cgroup"
+    cpu_quota = None
+    cpu_max = cgroup / "cpu.max"
+    try:
+        cpu_max_exists = cpu_max.exists()
+    except OSError:
+        cpu_max_exists = False
+    if cpu_max_exists:
+        try:
+            quota, period = cpu_max.read_text().split()[:2]
+            if quota != "max":
+                cpu_quota = int(quota) / int(period)
+        except (OSError, ValueError):
+            pass
+    if cpu_quota is None:
+        quota = _read_int_file(cgroup / "cpu/cpu.cfs_quota_us")
+        period = _read_int_file(cgroup / "cpu/cpu.cfs_period_us")
+        if quota and period and quota > 0:
+            cpu_quota = quota / period
+    mem_limit = _read_int_file(cgroup / "memory.max")
+    mem_current = _read_int_file(cgroup / "memory.current")
+    if mem_limit is None:
+        mem_limit = _read_int_file(
+            cgroup / "memory/memory.limit_in_bytes")
+        mem_current = _read_int_file(
+            cgroup / "memory/memory.usage_in_bytes")
+        if mem_limit is not None and mem_limit > 1 << 62:
+            mem_limit = None
+    load = None
+    try:
+        load = float((root / "proc/loadavg").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    psi = None
+    try:
+        for line in (root / "proc/pressure/memory").read_text(
+                encoding="utf-8").splitlines():
+            if line.startswith("some"):
+                for field in line.split():
+                    if field.startswith("avg10="):
+                        psi = float(field[6:])
+    except (OSError, ValueError):
+        pass
+    mem_total = mem.get("MemTotal")
+    mem_available = mem.get("MemAvailable", mem_total)
+    cgroup_headroom = None
+    if mem_limit is not None and mem_current is not None:
+        cgroup_headroom = max(0, mem_limit - mem_current)
+    effective_available = mem_available
+    if cgroup_headroom is not None and effective_available is not None:
+        effective_available = min(effective_available, cgroup_headroom)
+    effective_total = mem_total
+    if mem_limit is not None and effective_total is not None:
+        effective_total = min(effective_total, mem_limit)
+    return {
+        "cpus_affinity": affinity,
+        "cpus_effective": min(affinity, cpu_quota)
+        if cpu_quota else float(affinity),
+        "mem_total": mem_total,
+        "mem_available": mem_available,
+        "swap_free": mem.get("SwapFree", 0),
+        "cgroup_mem_limit": mem_limit,
+        "cgroup_mem_current": mem_current,
+        "effective_total": effective_total,
+        "effective_available": effective_available,
+        "load1": load,
+        "psi_mem_avg10": psi,
+    }
+
+
+def resource_budget(resources=None, peak_bytes=BUILD_PEAK_BYTES,
+                    requested_jobs=None):
+    """Decide build jobs/gate from detected resources.
+
+    Default is always 1 job. Explicit --jobs is capped by effective
+    CPUs and by RAM after the service reserve; the cap is reported,
+    never silent. Insufficient RAM refuses the build with the
+    package alternative instead of risking the OOM killer choosing
+    between the compiler and production services."""
+    res = resources or detect_resources()
+    available = res.get("effective_available")
+    total = res.get("effective_total") or available
+    if available is None or total is None:
+        return {"ok": False, "jobs": 0, "resources": res,
+                "reason": "cannot determine available RAM; refusing "
+                          "to build blind on a production host"}
+    reserve = min(384 * MIB, max(SERVICE_RESERVE_MIN, total // 5))
+    usable = available - reserve
+    jobs = 1
+    capped = None
+    if requested_jobs is not None:
+        if not 1 <= requested_jobs <= 16:
+            raise ManagerError("jobs must be between 1 and 16", 2)
+        by_cpu = max(1, int(res["cpus_effective"]))
+        by_ram = max(1, usable // peak_bytes) if usable > 0 else 1
+        jobs = min(requested_jobs, by_cpu, by_ram)
+        if jobs < requested_jobs:
+            capped = (f"jobs capped {requested_jobs} -> {jobs} "
+                      f"(effective CPUs {res['cpus_effective']:.1f}, "
+                      f"usable RAM {usable // MIB} MiB after "
+                      f"{reserve // MIB} MiB service reserve)")
+    if usable < peak_bytes:
+        return {"ok": False, "jobs": 0, "resources": res,
+                "reserve": reserve, "usable": usable,
+                "reason": (
+                    f"insufficient RAM to build safely: "
+                    f"{available // MIB} MiB available, "
+                    f"{reserve // MIB} MiB reserved for running "
+                    f"services, compiler peak estimated "
+                    f"{peak_bytes // MIB} MiB. Refusing to build; "
+                    "use a trusted APT package update or build on "
+                    "another machine and transfer a verified "
+                    "artifact. Swap/services will not be touched.")}
+    return {"ok": True, "jobs": jobs, "resources": res,
+            "reserve": reserve, "usable": usable, "capped": capped,
+            "memory_max": usable,
+            "cpu_quota_percent": max(
+                20, min(100, int(res["cpus_effective"] * 100)))}
+
+
+def disk_budget(path, needed_bytes, needed_inodes=0):
+    """Free bytes + inodes with a production reserve, so a build can
+    never fill the filesystem serving websites."""
+    probe = _space_probe(path)
+    usage = shutil.disk_usage(probe)
+    info = os.statvfs(probe)
+    reserve = max(DISK_RESERVE_MIN, usage.total // 20)
+    return {"probe": str(probe), "free": usage.free,
+            "reserve": reserve,
+            "free_inodes": info.f_favail,
+            "ok": usage.free >= needed_bytes + reserve
+            and info.f_favail >= needed_inodes + 10000}
 
 
 def capture_metadata(path):
@@ -780,24 +961,40 @@ class Backup:
         return self.id
 
 def _is_mutating_command(cmd):
-    """Commands that must never execute under --dry-run (SEC-005)."""
+    """Commands that must never execute under --dry-run (SEC-005/022).
+    Read-only allowlist; anything unrecognized that is a known system
+    mutator counts as mutating."""
     if not cmd:
         return False
     name = Path(cmd[0]).name
-    args = cmd[1:]
+    args = [str(a) for a in cmd[1:]]
     if name == "systemctl":
         return bool(args) and args[0] not in (
             "is-active", "is-enabled", "is-system-running", "show",
             "status", "cat")
     if name == "apt-get":
-        return any(a in ("install", "remove", "purge", "update", "upgrade",
-                         "dist-upgrade", "autoremove") for a in args) \
-            and "-s" not in args and "--simulate" not in args
+        return "-s" not in args and "--simulate" not in args and any(
+            a in ("install", "remove", "purge", "update", "upgrade",
+                  "dist-upgrade", "autoremove", "download", "source",
+                  "build-dep", "clean", "autoclean") for a in args)
+    if name == "apt-mark":
+        return bool(args) and args[0] not in (
+            "showmanual", "showauto", "showhold")
+    if name == "dpkg":
+        return not any(a in ("-S", "--search", "--print-architecture",
+                             "--audit", "-l", "--list", "-s",
+                             "--status") for a in args)
     if name == "update-alternatives":
         return any(a in ("--install", "--set", "--remove", "--auto")
                    for a in args)
+    if name == "supervisorctl":
+        return bool(args) and args[0] not in ("status", "version")
+    if name == "tar":
+        return any(a.startswith("-") and "x" in a for a in args)
     if name in ("rm", "cp", "mv", "ln", "install", "chown", "chmod",
-                "mkdir", "rmdir", "touch", "tee", "supervisorctl"):
+                "mkdir", "rmdir", "touch", "tee", "make", "runuser",
+                "useradd", "userdel", "usermod", "groupadd",
+                "setfacl", "setfattr", "ldconfig"):
         return True
     if name == "nginx":
         return "-t" not in args and "-T" not in args
@@ -842,11 +1039,35 @@ class Manager:
         validate_version(version, branch_ok=True)
         if not POOL_RE.fullmatch(str(pool)):
             raise ManagerError(f"Invalid pool name: {pool!r}", 2)
+        # SEC-021: a named pool resolves through its real pool
+        # config (managed or APT); never silently fall back to the
+        # www pool, which would break per-site isolation.
+        for entry in self.parse_pools():
+            if entry["name"] == pool and entry["listen"] \
+                    and entry["version"] in (version,
+                                             branch_of(version)):
+                return entry["listen"]
         if self.is_managed(version):
             if pool == "www":
                 return f"/run/php-src-{version}/fpm.sock"
             return f"/run/php-src-{version}/{pool}.sock"
-        return f"/run/php/php{branch_of(version)}-fpm.sock"
+        if pool == "www":
+            return f"/run/php/php{branch_of(version)}-fpm.sock"
+        return f"/run/php/php{branch_of(version)}-fpm-{pool}.sock"
+
+    def pool_for_socket(self, socket):
+        """Pool config entry serving a socket, or None."""
+        for entry in self.parse_pools():
+            if entry["listen"] == socket:
+                return entry
+        return None
+
+    def pool_entry(self, version, pool):
+        for entry in self.parse_pools():
+            if entry["name"] == pool and entry["version"] in (
+                    version, branch_of(version)):
+                return entry
+        return None
 
     def unit_name(self, version):
         validate_version(version, branch_ok=True)
@@ -874,16 +1095,25 @@ class Manager:
                 "Privileged operation requires running php-manager as "
                 "root (use: sudo php-manager ...); per-command sudo "
                 "mode is disabled for safety", 3)
-        if env is None and privileged and not self.sandbox:
-            env = {k: v for k, v in os.environ.items()
-                   if k not in ("LD_PRELOAD", "LD_LIBRARY_PATH",
-                                "APT_CONFIG", "PHP_INI_SCAN_DIR", "PHPRC")}
-            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:" \
-                          "/usr/bin:/sbin:/bin"
+        if env is None:
+            # SEC-025: allowlist, never blacklist. A poisoned operator
+            # shell (LD_PRELOAD/LD_AUDIT/PYTHONPATH/PHPRC/...) must
+            # not reach root subprocesses or verified PHP binaries.
+            env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:"
+                           "/usr/bin:/sbin:/bin",
+                   "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                   "HOME": "/root" if os.geteuid() == 0 else "/nonexistent",
+                   "DEBIAN_FRONTEND": "noninteractive"}
         result = subprocess.run(
             argv, cwd=cwd, env=env,
             timeout=timeout if timeout is not None else 3600,
             input=input_text, text=True, capture_output=capture)
+        if capture:
+            # Cap captured output in RAM; keep the tail.
+            for attr in ("stdout", "stderr"):
+                value = getattr(result, attr) or ""
+                if len(value) > 1024 * 1024:
+                    setattr(result, attr, value[-1024 * 1024:])
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()[-2000:] \
                 if capture else ""
@@ -951,7 +1181,7 @@ class Manager:
         allowed = (restore_path_allowed(self, path) and rel not in (
             "/etc/nginx", "/etc/php", "/etc/systemd/system",
             "/etc/supervisor", "/etc/cron.d", "/var/www")) or bool(
-            re.fullmatch(r"/opt/\.php-\d+\.\d+\.\d+\.tmp-\d+", rel)
+            re.fullmatch(r"/opt/\.php-\d+\.\d+\.\d+\.tmp-(?:\d+|[a-f0-9]{12})", rel)
             or re.fullmatch(
                 r"/etc/systemd/system/\..+\.(?:restore|pre-rollback)"
                 r"-[a-f0-9]{12}", rel)
@@ -986,7 +1216,8 @@ class Manager:
                     raise ManagerError(
                         f"State dir owned by untrusted uid "
                         f"{info.st_uid}: {directory}", 4)
-                if info.st_mode & 0o022 and not self.sandbox:
+                if info.st_mode & 0o002 or (
+                info.st_mode & 0o020 and not self.sandbox):
                     raise ManagerError(
                         f"State dir is group/world-writable: {directory}", 4)
                 continue
@@ -1018,6 +1249,19 @@ class Manager:
             log_path = self.state_dir / "manager.log"
             if log_path.is_symlink():
                 return
+            try:
+                if log_path.exists() and \
+                        log_path.stat().st_size > 5 * 1024 * 1024:
+                    for index in (2, 1):
+                        older = self.state_dir / f"manager.log.{index}"
+                        newer = self.state_dir / \
+                            f"manager.log.{index + 1}"
+                        if older.exists() and not older.is_symlink():
+                            os.replace(older, newer)
+                    os.replace(log_path,
+                               self.state_dir / "manager.log.1")
+            except OSError:
+                pass
             fd = os.open(log_path, os.O_WRONLY | os.O_CREAT
                          | os.O_APPEND | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as handle:
@@ -1057,7 +1301,7 @@ class Manager:
                              expected_keys | {"transaction_kind"}):
             bad(f"keys {sorted(set(data) ^ expected_keys)}")
         if data.get("transaction_kind", "rollback") not in (
-                "rollback", "apt"):
+                "rollback", "apt", "install", "mutation"):
             bad("transaction_kind")
         if data["schema"] != 1 or isinstance(data["schema"], bool) \
                 or data["kind"] != "rollback-journal":
@@ -1084,7 +1328,11 @@ class Manager:
         if data["phase"] not in ("prepared", "staged", "swapped",
                                  "apt-pending", "recovering",
                                  "recovery-failed", "committed",
-                                 "recovered"):
+                                 "recovered", "install-prepared",
+                                 "install-building", "install-staged",
+                                 "install-swapped",
+                                 "install-configuring",
+                                 "mutation-pending"):
             bad("phase")
         if not isinstance(data["pid"], int) \
                 or isinstance(data["pid"], bool) \
@@ -1233,7 +1481,8 @@ class Manager:
         # before any new mutation, never silently layered over.
         if not self.dry_run and (self.journal_path.exists()
                                  or self.journal_path.is_symlink()) \
-                and not getattr(self, "_recovering", False):
+                and not getattr(self, "_recovering", False) \
+                and not getattr(self, "_journal_active", False):
             raise ManagerError(
                 "Unfinished rollback transaction found; run "
                 "'php-manager recover' before mutating anything", 3)
@@ -1280,10 +1529,18 @@ class Manager:
                     self.t("err_discovery", error=f"no cache: {exc}"), 5)
         try:
             rows = parse_active(fetch_json(ACTIVE_URL))
-        except ManagerError:
-            raise
-        except Exception as exc:  # network / schema: fail closed
-            raise ManagerError(self.t("err_discovery", error=str(exc)), 5)
+        except Exception as exc:
+            # Network failure: fall back to the validated discovery
+            # cache (tarball SHA-256 is still verified at download).
+            # No cache -> fail closed.
+            try:
+                rows, queried = self.discover(offline=True)
+                print(f"Warning: php.net unreachable ({exc}); using "
+                      f"discovery cache from {queried}")
+                return rows, queried
+            except ManagerError:
+                raise ManagerError(
+                    self.t("err_discovery", error=str(exc)), 5)
         queried = datetime.now(timezone.utc).isoformat()
         if not self.dry_run and (self.sandbox or os.geteuid() == 0):
             try:
@@ -1347,6 +1604,44 @@ class Manager:
                           capture=True)
         return result.returncode == 0
 
+    def _dpkg_owner_package(self, path):
+        if self.sandbox:
+            return None
+        result = self.run(["dpkg", "-S", str(path)], check=False,
+                          capture=True)
+        if result.returncode != 0:
+            return None
+        first = (result.stdout or "").splitlines()
+        if not first or ":" not in first[0]:
+            return None
+        return first[0].split(":", 1)[0].strip()
+
+    def _trusted_path(self, path, directory=False):
+        """SEC-019: provenance gate before executing any PHP binary.
+        Real hosts: root-owned, not group/other-writable, never a
+        symlink, no setuid/setgid. Sandbox fixtures may be owned by
+        the test invoker."""
+        path = Path(path)
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            return False
+        if directory and not stat.S_ISDIR(info.st_mode):
+            return False
+        if not directory and not stat.S_ISREG(info.st_mode):
+            return False
+        owners = (0, os.geteuid()) if self.sandbox else (0,)
+        if info.st_uid not in owners:
+            return False
+        if info.st_mode & 0o002 or (
+                info.st_mode & 0o020 and not self.sandbox):
+            return False
+        if not directory and info.st_mode & 0o6000:
+            return False
+        return True
+
     def installed(self):
         """Managed + APT installs. Unknown /opt binaries are listed but
         never executed (planted-binary protection)."""
@@ -1363,14 +1658,41 @@ class Manager:
                     try:
                         meta = json.loads(marker.read_text(encoding="utf-8"))
                         version = meta["version"]
-                        # Marker must agree with the directory name and
-                        # be owned by root/the invoker, not planted.
+                        # SEC-019: marker agrees with the directory,
+                        # the whole exec-relevant tree is root-owned
+                        # and not writable by group/other (no planted
+                        # binary, ini or .so), and recorded binary
+                        # hashes match when present.
                         if not VERSION_RE.fullmatch(str(version)) \
                                 or prefix.name != f"php-{version}" \
-                                or marker.lstat().st_uid not in (0, os.geteuid()) \
-                                or binary.lstat().st_uid not in (0, os.geteuid()) \
-                                or binary.lstat().st_mode & 0o022:
+                                or not self._trusted_path(prefix, True) \
+                                or not self._trusted_path(marker) \
+                                or not self._trusted_path(binary):
                             raise ValueError("untrusted marker")
+                        for sub in ("bin", "sbin", "etc", "etc/conf.d",
+                                    "etc/pool.d"):
+                            sub_path = prefix / sub
+                            if sub_path.exists() and not \
+                                    self._trusted_path(sub_path, True):
+                                raise ValueError(f"untrusted {sub}")
+                        for rel in ("sbin/php-fpm", "bin/phpize",
+                                    "bin/php-config"):
+                            tool = prefix / rel
+                            if tool.exists() and not \
+                                    self._trusted_path(tool):
+                                raise ValueError(f"untrusted {rel}")
+                        hashes = meta.get("binary_hashes") or {}
+                        if not isinstance(hashes, dict):
+                            raise ValueError("binary_hashes invalid")
+                        for rel, digest in hashes.items():
+                            if rel not in ("bin/php", "sbin/php-fpm",
+                                           "bin/phpize",
+                                           "bin/php-config") \
+                                    or not SHA_RE.fullmatch(str(digest)) \
+                                    or file_digest(prefix / rel) \
+                                    != str(digest).lower():
+                                raise ValueError(
+                                    f"binary hash mismatch {rel}")
                     except (OSError, ValueError, KeyError):
                         rows.append({"version": prefix.name[4:],
                                      "kind": "unknown",
@@ -1390,10 +1712,21 @@ class Manager:
             for binary in sorted(usr_bin.glob("php[0-9]*.[0-9]*")):
                 if not re.fullmatch(r"php\d+\.\d+", binary.name):
                     continue
-                if not self._dpkg_owned(binary):
+                # SEC-019: dpkg ownership alone is not provenance:
+                # the file itself must be a root-owned regular file
+                # (not a symlink to a planted binary), owned by the
+                # exact php<branch>-cli package, and report a
+                # version inside that branch before it is executed
+                # again anywhere.
+                if not self._trusted_path(binary):
+                    continue
+                branch = binary.name[3:]
+                if not self.sandbox and \
+                        self._dpkg_owner_package(binary) \
+                        != f"php{branch}-cli":
                     continue
                 version = self._php_version_of(binary)
-                if version:
+                if version and branch_of(version) == branch:
                     rows.append({"version": version, "kind": "apt",
                                  "binary": str(binary), "prefix": None,
                                  "verified": True})
@@ -1446,19 +1779,32 @@ class Manager:
         return {"target": target, "mode": mode, "priority": priority}
 
     def default_cli(self):
+        """SEC-019: never execute an alternatives target that is not
+        a verified install. Unknown targets report version=None and
+        unverified=True; callers needing parity fail closed."""
         target = self.alternatives_target()
         binary = target or (str(self.p("/usr/bin/php"))
                             if self.p("/usr/bin/php").exists() else None)
         version = None
         if binary:
+            # Ubuntu php.default resolves to the APT binary.
+            resolved = binary
+            if Path(binary).name == "php.default":
+                for row in self.installed():
+                    if row["kind"] == "apt" and row["verified"]:
+                        resolved = row["binary"]
+                        break
             for row in self.installed():
-                if row["binary"] == binary or (
+                if not row["verified"]:
+                    continue
+                if row["binary"] in (binary, resolved) or (
                         row["kind"] == "managed"
-                        and binary.startswith(row["prefix"])):
+                        and is_within(Path(binary),
+                                      Path(row["prefix"]))):
                     version = row["version"]
-            if version is None and Path(binary).exists():
-                version = self._php_version_of(binary)
-        return {"binary": binary, "version": version}
+                    break
+        return {"binary": binary, "version": version,
+                "unverified": bool(binary) and version is None}
 
     def extensions(self, version):
         row = self.find_installed(version)
@@ -1516,10 +1862,16 @@ class Manager:
         if opt.is_dir():
             candidates += list(opt.glob("php-*/etc/pool.d/*.conf"))
         for conf in sorted(candidates):
-            text = conf.read_text(encoding="utf-8", errors="replace")
+            try:
+                text = conf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
             name = re.search(r"^\[([^\]]+)\]", text, re.M)
             listen = re.search(r"^listen\s*=\s*(\S+)", text, re.M)
             user = re.search(r"^user\s*=\s*(\S+)", text, re.M)
+            group = re.search(r"^group\s*=\s*(\S+)", text, re.M)
+            children = re.search(
+                r"^pm\.max_children\s*=\s*(\d+)", text, re.M)
             # Attribute the pool to its PHP version from the config
             # path, so custom socket names still map to a consumer.
             pool_version = None
@@ -1531,6 +1883,9 @@ class Manager:
                           "name": name.group(1) if name else conf.stem,
                           "listen": listen.group(1) if listen else None,
                           "user": user.group(1) if user else None,
+                          "group": group.group(1) if group else None,
+                          "max_children": int(children.group(1))
+                          if children else None,
                           "version": pool_version})
         return pools
 
@@ -2384,6 +2739,64 @@ def verify_fpm_sockets(m, unit, wait_seconds=5):
     return failures
 
 
+APT_SECURITY_OPTIONS = [
+    "-o", "Acquire::AllowInsecureRepositories=false",
+    "-o", "Acquire::https::Verify-Peer=true",
+    "-o", "Acquire::https::Verify-Host=true",
+]
+
+
+def apt_supply_chain_audit(m):
+    """SEC-025: surface third-party APT sources/hooks before any APT
+    mutation. We never add repositories ourselves; if the operator
+    already has non-Ubuntu sources or invoke hooks, say so loudly
+    instead of silently amplifying them as root."""
+    warnings = []
+    if m.sandbox:
+        return warnings
+    official = ("archive.ubuntu.com", "security.ubuntu.com",
+                "ports.ubuntu.com", "mirror.cogentco.com")
+    source_files = []
+    for base in (m.p("/etc/apt/sources.list"),
+                 m.p("/etc/apt/sources.list.d")):
+        if base.is_file():
+            source_files.append(base)
+        elif base.is_dir():
+            source_files += sorted(base.glob("*.list"))
+            source_files += sorted(base.glob("*.sources"))
+    for path in source_files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for url in re.findall(r"https?://([^/\s]+)", text):
+            host = url.split("@")[-1].split(":")[0]
+            if not any(host == ok or host.endswith("." + ok)
+                       for ok in official):
+                warnings.append(
+                    f"non-Ubuntu APT source {host} in {path}")
+    conf_dir = m.p("/etc/apt/apt.conf.d")
+    if conf_dir.is_dir():
+        for path in sorted(conf_dir.iterdir()):
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8",
+                                      errors="replace")
+            except OSError:
+                continue
+            if re.search(r"(Pre|Post)-Invoke", text):
+                warnings.append(f"APT invoke hook in {path}")
+    return sorted(set(warnings))
+
+
+def warn_apt_supply_chain(m):
+    for warning in apt_supply_chain_audit(m):
+        print(f"Warning (SEC-025): {warning}. Package maintainer "
+              "scripts and hooks run as root during APT operations; "
+              "verify this source/hook is operator-approved.")
+
+
 def _apt_env():
     env = _build_env("/tmp")
     env["LC_ALL"] = "C"
@@ -2449,7 +2862,8 @@ def apt_state_snapshot(m, names):
 def _apt_simulate(m, args):
     """Parse an apt simulation; return (inst, remv, conf) name sets
     with versions. Fail-closed on simulation error."""
-    result = m.run(["apt-get", "-s", "--no-install-recommends"] + args,
+    result = m.run(["apt-get", "-s", "--no-install-recommends"]
+                   + APT_SECURITY_OPTIONS + args,
                    check=False, capture=True, env=_apt_env())
     if result.returncode != 0:
         raise ManagerError(
@@ -2472,8 +2886,10 @@ def _apt_simulate(m, args):
 
 
 def _apt_run(m, args):
+    warn_apt_supply_chain(m)
     return m.run(["apt-get", "-y", "--no-install-recommends",
-                  "-o", "Dpkg::Options::=--force-confold"] + args,
+                  "-o", "Dpkg::Options::=--force-confold"]
+                 + APT_SECURITY_OPTIONS + args,
                  privileged=True, check=False, capture=True,
                  env=_apt_env())
 
@@ -3198,6 +3614,120 @@ def restore_backup(m, backup_id, allow_legacy=False, _inject_failure=None,
     return backup_id
 
 
+def _snapshot_pre_state(m, operation):
+    backup = Backup(m, operation)
+    for path in ("/etc/nginx", "/etc/php", "/etc/systemd/system",
+                 "/etc/supervisor", "/etc/cron.d"):
+        target = m.p(path)
+        if target.exists():
+            backup.snapshot(target)
+    backup.snapshot_alternatives()
+    if not m.sandbox and not m.dry_run:
+        backup.snapshot_service("nginx.service")
+        for row in m.installed():
+            if row["verified"]:
+                backup.snapshot_service(m.unit_name(row["version"]))
+    return backup
+
+
+@contextlib.contextmanager
+def journaled_mutation(m, label):
+    """SEC-023: every mutating command runs under the HMAC journal.
+    SIGKILL/SSH-loss leaves the journal; recover restores the exact
+    pre-command config/runtime state. Dry-run is untouched."""
+    if m.dry_run:
+        yield
+        return
+    m.preflight_mutating()
+    backup = _snapshot_pre_state(m, "mutation")
+    backup_id = backup.save()
+    pre = _snapshot_pre_state(m, "pre-rollback")
+    pre_id = pre.save()
+    tx = uuid.uuid4().hex
+    journal = {
+        "schema": 1, "kind": "rollback-journal",
+        "transaction_id": tx, "recovery_transaction_id": None,
+        "backup_id": backup_id, "pre_rollback_id": pre_id,
+        "transaction_kind": "mutation",
+        "host_id": host_identity(m), "phase": "mutation-pending",
+        "pid": os.getpid(),
+        "created_at": datetime.now(timezone.utc).isoformat()}
+    journal = m.write_journal(journal)
+    m._journal_active = True
+    old_handlers = {}
+    def _interrupt(signum, frame):
+        raise ManagerError(
+            f"Interrupted by signal {signum} during {label}; "
+            "restoring pre-command state", 4)
+    if not m.sandbox:
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            try:
+                old_handlers[sig] = signal.signal(sig, _interrupt)
+            except (ValueError, OSError):
+                pass
+    try:
+        yield
+    except BaseException:
+        try:
+            recovery_tx = uuid.uuid4().hex
+            journal["recovery_transaction_id"] = recovery_tx
+            journal["phase"] = "recovering"
+            m.write_journal(journal)
+            restore_backup(m, pre_id, _is_recovery=True,
+                           _transaction_id=recovery_tx,
+                           _journal=journal)
+            journal["phase"] = "recovered"
+            m.write_journal(journal)
+            m.clear_journal()
+        except Exception:
+            journal["phase"] = "recovery-failed"
+            try:
+                m.write_journal(journal)
+            except Exception:
+                pass
+        raise
+    else:
+        journal["phase"] = "committed"
+        m.write_journal(journal)
+        m.clear_journal()
+    finally:
+        m._journal_active = False
+        for sig, handler in old_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+
+
+def _cleanup_install_artifacts(m, prepared, tx):
+    """Exact derived install artifacts: work dir + tmp prefix named
+    by transaction ID, version from the validated manifest."""
+    failures = []
+    versions = set()
+    for entry, _path, _copy in prepared:
+        match = re.fullmatch(r"/opt/php-(\d+\.\d+\.\d+)",
+                             str(entry.get("path", "")))
+        if match:
+            versions.add(match.group(1))
+    candidates = []
+    for parent in (Path("/var/lib/php-manager-build"), Path("/var/tmp"),
+                   m.state_dir):
+        candidates.append(parent / f"php-manager-build-{tx[:12]}")
+    for version in versions:
+        candidates.append(
+            m.p("/opt") / f".php-{version}.tmp-{tx[:12]}")
+    for candidate in candidates:
+        if candidate.is_symlink():
+            candidate.unlink()
+        elif candidate.is_dir():
+            shutil.rmtree(candidate, ignore_errors=True)
+            if candidate.exists():
+                failures.append(f"cleanup {candidate} failed")
+        elif candidate.exists():
+            candidate.unlink()
+    return failures
+
+
 def recover_transaction(m):
     """SEC-010/016/017/018: recover an interrupted transaction.
 
@@ -3206,6 +3736,18 @@ def recover_transaction(m):
     journal. Journal is cleared only after the restored runtime
     and APT state verify and cleanup succeeds.
     """
+    if m.dry_run:
+        journal = m.read_journal()
+        if journal is None:
+            print("No unfinished rollback transaction.")
+            return None
+        print(m.t("dry_run"))
+        print(f"  Would recover {journal.get('transaction_kind', 'rollback')}"
+              f" transaction phase={journal['phase']} "
+              f"backup={journal['backup_id']} "
+              f"pre-rollback={journal['pre_rollback_id']}; "
+              "journal and artifacts unchanged in dry-run.")
+        return None
     m.require_root_for_mutation()
     journal = m.read_journal()
     if journal is None:
@@ -3296,6 +3838,9 @@ def recover_transaction(m):
         cleanup = _cleanup_transaction_artifacts(
             m, pre_prepared,
             [journal["transaction_id"], recovery_tx])
+        if journal.get("transaction_kind") == "install":
+            cleanup += _cleanup_install_artifacts(
+                m, pre_prepared, journal["transaction_id"])
         if cleanup:
             raise ManagerError(
                 "Pre-rollback state restored and verified, but "
@@ -3316,14 +3861,66 @@ def list_backups(m):
         for entry in sorted(m.backup_root.iterdir(), reverse=True):
             manifest = entry / "manifest.json"
             if manifest.exists():
+                size = _tree_size_inodes(entry)[0] \
+                    if entry.is_dir() else 0
                 try:
                     data = json.loads(manifest.read_text(encoding="utf-8"))
                     rows.append({"id": entry.name,
                                  "created_at": data.get("created_at"),
-                                 "entries": len(data.get("entries", []))})
+                                 "entries": len(data.get("entries", [])),
+                                 "size_bytes": size})
                 except ValueError:
-                    rows.append({"id": entry.name})
+                    rows.append({"id": entry.name, "size_bytes": size})
     return rows
+
+
+def backup_usage(m):
+    rows = list_backups(m)
+    total = sum(row.get("size_bytes", 0) for row in rows)
+    disk = disk_budget(m.backup_root, 0) \
+        if m.backup_root.exists() else None
+    return {"count": len(rows), "total_bytes": total, "rows": rows,
+            "disk_free": disk["free"] if disk else None,
+            "warn": bool(disk) and total > disk["free"] // 2}
+
+
+def prune_backups(m, keep=10, confirm=None):
+    """Explicit prune only. Never auto-deletes, never deletes the
+    newest `keep`, and never deletes backups a live journal needs
+    for rollback/recovery."""
+    rows = list_backups(m)
+    protected = {row["id"] for row in rows[:keep]}
+    journal = None
+    try:
+        journal = m.read_journal()
+    except ManagerError:
+        journal = None
+    if journal:
+        protected.add(journal["backup_id"])
+        protected.add(journal["pre_rollback_id"])
+    candidates = [row for row in rows if row["id"] not in protected]
+    total = sum(row.get("size_bytes", 0) for row in candidates)
+    if confirm != "PRUNE":
+        print(f"Dry-run: {len(candidates)} backup(s), "
+              f"{total // MIB} MiB would be pruned; keeping newest "
+              f"{keep} plus journal-referenced backups. Re-run "
+              "with --confirm PRUNE to delete.")
+        for row in candidates:
+            print(f"  {row['id']} {row.get('size_bytes', 0) // MIB} MiB")
+        return candidates
+    if m.dry_run:
+        print(m.t("dry_run"))
+        return candidates
+    m.require_root_for_mutation()
+    m.preflight_mutating()
+    for row in candidates:
+        target = m.backup_root / row["id"]
+        if target.is_symlink() or not BACKUP_ID_RE.fullmatch(row["id"]):
+            raise ManagerError(f"Refusing to prune {target}", 4)
+        shutil.rmtree(target)
+    print(f"Pruned {len(candidates)} backup(s), "
+          f"{total // MIB} MiB freed.")
+    return candidates
 
 
 def _run_apt_transaction(m, backup_id, pre_id, perform, verify):
@@ -3399,7 +3996,9 @@ def _download_apt_artifacts(m, backup, packages):
     apt_dir.mkdir(parents=True, exist_ok=True)
     apt_dir.chmod(0o700)
     pins = [f"{pkg['name']}={pkg['version']}" for pkg in packages]
-    result = m.run(["apt-get", "download"] + pins, privileged=True,
+    warn_apt_supply_chain(m)
+    result = m.run(["apt-get"] + APT_SECURITY_OPTIONS
+                   + ["download"] + pins, privileged=True,
                    check=False, capture=True, cwd=str(apt_dir),
                    env=_apt_env())
     if result.returncode != 0:
@@ -3448,7 +4047,9 @@ def install_dependencies(m, with_nginx=False):
         print(m.t("info_deps"))
         return
     print(m.t("info_deps"))
-    apt = ["apt-get", "-o", "Acquire::Retries=2",
+    warn_apt_supply_chain(m)
+    apt = ["apt-get"] + APT_SECURITY_OPTIONS + [
+           "-o", "Acquire::Retries=2",
            "-o", "Acquire::http::Timeout=30",
            "-o", "Acquire::https::Timeout=30"]
     m.run(apt + ["update"], privileged=True, env=_apt_env())
@@ -3534,6 +4135,152 @@ def missing_packages(m, packages):
             missing.append(package)
     return missing
 
+def _process_group_rss(pgid):
+    total = 0
+    proc = Path("/proc")
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat_text = (entry / "stat").read_text()
+            fields = stat_text[stat_text.rfind(")") + 2:].split()
+            if int(fields[2]) != pgid:  # pgrp
+                continue
+            for line in (entry / "status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    total += int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            continue
+    return total
+
+
+def _tree_size_inodes(path):
+    size = inodes = 0
+    for dirpath, dirnames, filenames in os.walk(path):
+        inodes += 1 + len(filenames)
+        for name in filenames:
+            try:
+                size += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                pass
+    return size, inodes
+
+
+def run_limited(m, argv, cwd=None, env=None, budget=None,
+                work_dir=None, quota_bytes=None, quota_inodes=None,
+                timeout=3600, label="build"):
+    """Low-resource runner: low CPU/IO priority, own process group,
+    continuous RSS/RAM/disk/inode monitoring, pause under pressure,
+    safe abort (TERM group, grace, KILL group) past hard limits.
+    Running services are never touched to make room."""
+    argv = [str(a) for a in argv]
+    if m.dry_run or m.sandbox:
+        return m.run(argv, cwd=cwd, env=env, timeout=timeout)
+    budget = budget or resource_budget()
+    memory_max = budget.get("memory_max") or BUILD_PEAK_BYTES
+    reserve = budget.get("reserve") or SERVICE_RESERVE_MIN
+    prefix = []
+    if shutil.which("nice"):
+        prefix += ["nice", "-n", "10"]
+    if shutil.which("ionice"):
+        prefix += ["ionice", "-c", "3"]
+    proc = subprocess.Popen(
+        prefix + argv, cwd=cwd, env=env, start_new_session=True)
+    pgid = proc.pid
+    started = time.time()
+    peak_rss = 0
+    paused_since = None
+    last_disk_check = 0.0
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            if time.time() - started > timeout:
+                raise ManagerError(
+                    f"{label} timed out after {timeout}s; aborting "
+                    "build process group", 4)
+            rss = _process_group_rss(pgid)
+            peak_rss = max(peak_rss, rss)
+            res = detect_resources()
+            available = res.get("effective_available") or 0
+            pressure = available < reserve // 2 or rss > memory_max
+            hard = rss > int(memory_max * 1.25)
+            if work_dir and time.time() - last_disk_check > 5:
+                last_disk_check = time.time()
+                size, inodes = _tree_size_inodes(work_dir)
+                if quota_bytes and size > quota_bytes:
+                    raise ManagerError(
+                        f"{label} exceeded disk quota "
+                        f"{quota_bytes // MIB} MiB; aborting safely",
+                        4)
+                if quota_inodes and inodes > quota_inodes:
+                    raise ManagerError(
+                        f"{label} exceeded inode quota "
+                        f"{quota_inodes}; aborting safely", 4)
+                disk = disk_budget(work_dir, 0)
+                if disk["free"] < 128 * MIB:
+                    raise ManagerError(
+                        f"disk nearly full on {disk['probe']} "
+                        f"({disk['free'] // MIB} MiB free); aborting "
+                        f"{label} to protect running services", 4)
+            if hard:
+                raise ManagerError(
+                    f"{label} RSS {rss // MIB} MiB exceeded hard "
+                    f"limit {int(memory_max * 1.25) // MIB} MiB; "
+                    "aborting safely", 4)
+            if pressure and paused_since is None:
+                try:
+                    os.killpg(pgid, signal.SIGSTOP)
+                except OSError:
+                    pass
+                paused_since = time.time()
+                print(f"[low-resource] paused {label}: RSS "
+                      f"{rss // MIB} MiB, available "
+                      f"{available // MIB} MiB")
+            elif not pressure and paused_since is not None:
+                try:
+                    os.killpg(pgid, signal.SIGCONT)
+                except OSError:
+                    pass
+                print(f"[low-resource] resumed {label}")
+                paused_since = None
+            elif paused_since is not None and \
+                    time.time() - paused_since > 300:
+                raise ManagerError(
+                    f"{label} paused 300s under memory pressure "
+                    "without recovery; aborting safely", 4)
+            time.sleep(1)
+    except BaseException:
+        if paused_since is not None:
+            try:
+                os.killpg(pgid, signal.SIGCONT)
+            except OSError:
+                pass
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait(timeout=10)
+        raise
+    m._last_build_stats = {
+        "label": label, "peak_rss": peak_rss,
+        "seconds": round(time.time() - started, 1)}
+    print(f"[low-resource] {label} done: peak RSS "
+          f"{peak_rss // MIB} MiB, "
+          f"{m._last_build_stats['seconds']}s")
+    if rc != 0:
+        raise ManagerError(
+            f"Command failed ({rc}): {' '.join(argv)}", 4)
+    return subprocess.CompletedProcess(argv, rc, "", "")
+
 
 def _build_env(work):
     return {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:"
@@ -3557,12 +4304,17 @@ def build_user():
     return "nobody", True
 
 
-def run_as_build_user(m, cmd, cwd, env):
+def run_as_build_user(m, cmd, cwd, env, budget=None, work_dir=None,
+                      quota_bytes=None, quota_inodes=None,
+                      label="build"):
     user, need_drop = build_user()
     argv = [str(c) for c in cmd]
     if need_drop and not m.sandbox:
         argv = ["runuser", "-u", user, "--"] + argv
-    return m.run(argv, cwd=cwd, env=env)
+    return run_limited(m, argv, cwd=cwd, env=env, budget=budget,
+                       work_dir=work_dir or cwd,
+                       quota_bytes=quota_bytes,
+                       quota_inodes=quota_inodes, label=label)
 
 
 def scan_stage(stage, prefix):
@@ -3735,16 +4487,36 @@ def normalize_stage_modes(stage):
     finally:
         os.close(fd)
 
+def fpm_ram_budget(m, resources=None):
+    """Aggregate RAM budget across ALL PHP-FPM versions/pools plus
+    per-master OPcache. No fixed minimum worker count: on a small
+    machine pools get 1 child (ondemand) and OPcache shrinks,
+    instead of a floor that exceeds RAM by construction."""
+    res = resources or (detect_resources() if not m.sandbox else {
+        "effective_total": 2048 * MIB})
+    total = res.get("effective_total") or 2048 * MIB
+    budget = total // 2
+    pools = m.parse_pools()
+    versions = {entry["version"] for entry in pools if entry["version"]}
+    existing_children = sum(entry.get("max_children") or 0
+                            for entry in pools)
+    child_bytes = 64 * MIB
+    masters = max(1, len(versions))
+    opcache_mb = max(16, min(256, (budget // masters // 4) // MIB))
+    committed = existing_children * child_bytes \
+        + masters * opcache_mb * MIB
+    remaining = max(0, budget - committed)
+    return {"total": total, "budget": budget, "pools": len(pools),
+            "versions": masters,
+            "existing_children": existing_children,
+            "opcache_mb": int(opcache_mb),
+            "committed": committed, "remaining": remaining,
+            "new_pool_max_children": max(
+                1, min(50, remaining // child_bytes or 1))}
+
+
 def tune_ini_content(m, version, opcache_so=None):
-    mem_kb = 0
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                mem_kb = int(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        pass
-    mem_mb = mem_kb // 1024 or 2048
-    opcache_mb = max(64, min(256, mem_mb // 16))
+    opcache_mb = fpm_ram_budget(m)["opcache_mb"]
     lines = [
         "; Managed by php-manager. Edit via: php-manager tune",
         "expose_php=Off", "display_errors=Off",
@@ -3754,7 +4526,7 @@ def tune_ini_content(m, version, opcache_so=None):
         "session.cookie_samesite=Lax",
         "opcache.enable=1", "opcache.enable_cli=0",
         f"opcache.memory_consumption={opcache_mb}",
-        "opcache.interned_strings_buffer=16",
+        f"opcache.interned_strings_buffer={max(4, opcache_mb // 8)}",
         "opcache.max_accelerated_files=50000",
         "opcache.validate_timestamps=1", "opcache.revalidate_freq=2",
         "realpath_cache_size=4M", "realpath_cache_ttl=600",
@@ -3767,15 +4539,7 @@ def tune_ini_content(m, version, opcache_so=None):
 def pool_content(m, version, name="www", user="www-data", group="www-data",
                  max_children=None):
     if max_children is None:
-        mem_kb = 0
-        try:
-            for line in Path("/proc/meminfo").read_text().splitlines():
-                if line.startswith("MemTotal:"):
-                    mem_kb = int(line.split()[1])
-        except (OSError, ValueError, IndexError):
-            pass
-        # Conservative estimate: half of RAM, ~64 MiB per child, capped.
-        max_children = max(5, min(50, (mem_kb // 1024 // 2) // 64 or 5))
+        max_children = fpm_ram_budget(m)["new_pool_max_children"]
     socket = m.socket_path(version, name)
     return f"""[{name}]
 user = {user}
@@ -3848,6 +4612,22 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
               f"socket {m.socket_path(version)}")
         return backup
     pool_dir.mkdir(parents=True, exist_ok=True)
+    if not m.sandbox:
+        pool_dir.chmod(0o755)  # SEC-019 trusted tree
+    marker_path = prefix / ".php-manager.json"
+    try:
+        meta = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    if not meta.get("binary_hashes"):
+        meta["binary_hashes"] = {
+            rel: file_digest(prefix / rel)
+            for rel in ("bin/php", "sbin/php-fpm", "bin/phpize",
+                        "bin/php-config")
+            if (prefix / rel).is_file()
+            and not (prefix / rel).is_symlink()}
+        m.write_system_file(
+            marker_path, json.dumps(meta, indent=2) + "\n", 0o644)
     copied = []
     if pools_from:
         old = m.find_installed(pools_from)
@@ -4143,16 +4923,43 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
     prefix = m.prefix(version)
     if prefix.exists() or prefix.is_symlink():
         raise ManagerError(m.t("err_prefix_exists", path=prefix), 3)
+    # SEC-022: dry-run returns before touching any directory.
+    budget = None
+    if not m.sandbox:
+        budget = resource_budget(requested_jobs=jobs)
+    if m.dry_run:
+        print(m.t("dry_run"))
+        print(f"  Download {DOWNLOAD_URL.format(version=version)}")
+        print(f"  SHA-256 {release['sha256']}")
+        if budget:
+            print(f"  Low-resource budget: ok={budget['ok']} "
+                  f"jobs={budget['jobs']} "
+                  f"available={budget['resources']['effective_available'] // MIB} MiB "
+                  f"reserve={budget.get('reserve', 0) // MIB} MiB")
+            if not budget["ok"]:
+                print(f"  Would refuse: {budget['reason']}")
+        print(f"  Build side-by-side into {prefix}; no service switch.")
+        return None
+    if budget and not budget["ok"]:
+        raise ManagerError(budget["reason"], 3)
+    if budget and budget.get("capped"):
+        print(f"[low-resource] {budget['capped']}")
+    jobs = budget["jobs"] if budget else (jobs or 1)
     opt_parent = prefix.parent
-    # SEC-008: build tree + staged tree + installed prefix can coexist;
-    # require headroom on both the work and install filesystems.
-    # SEC-013: build tree, staged prefix, installed prefix and backup
-    # can coexist; aggregate per filesystem/device before mutation.
     work_parent = choose_work_parent(m, 2 * 1024 ** 3, "PHP build tree")
     require_space_many([
         (opt_parent, 2 * 1024 ** 3, "PHP install prefix"),
         (work_parent, 2 * 1024 ** 3, "PHP build tree"),
         (m.backup_root, 256 * 1024 * 1024, "PHP install backup")])
+    for path, needed in ((opt_parent, 1024 ** 3),
+                         (work_parent, 2 * 1024 ** 3)):
+        disk = disk_budget(path, needed, needed_inodes=100000)
+        if not disk["ok"] and not m.sandbox:
+            raise ManagerError(
+                f"Insufficient disk/inode headroom on {disk['probe']}: "
+                f"free {disk['free'] // MIB} MiB, reserve "
+                f"{disk['reserve'] // MIB} MiB, free inodes "
+                f"{disk['free_inodes']}; refusing to build", 3)
     missing = missing_packages(m, BUILD_PACKAGES)
     if missing and not m.sandbox:
         if install_deps:
@@ -4161,31 +4968,50 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
             raise ManagerError(
                 "Missing build packages: " + ", ".join(missing)
                 + ". Run: php-manager dependencies", 3)
-    if m.dry_run:
-        print(m.t("dry_run"))
-        print(f"  Download {DOWNLOAD_URL.format(version=version)}")
-        print(f"  SHA-256 {release['sha256']}")
-        print(f"  Build side-by-side into {prefix}; no service switch.")
-        return None
     user, drop = build_user()
+    # SEC-023: journal the whole install before download. Work and
+    # tmp-prefix names derive from the transaction ID so recovery
+    # cleanup is exact, never journal-supplied paths.
+    tx = uuid.uuid4().hex
     if m.sandbox:
-        work = Path(tempfile.mkdtemp(prefix="php-manager-build-",
-                                     dir=str(m.state_dir)))
+        work = m.state_dir / f"php-manager-build-{tx[:12]}"
+        work.mkdir(parents=True, exist_ok=True)
     elif drop:
-        work = Path(tempfile.mkdtemp(prefix="php-manager-build-",
-                                     dir=str(work_parent)))
+        work = work_parent / f"php-manager-build-{tx[:12]}"
+        work.mkdir(mode=0o700)
         shutil.chown(work, user=user)
         work.chmod(0o700)
     else:
         cache = Path.home() / ".cache" / "php-manager"
         cache.mkdir(parents=True, exist_ok=True)
-        work = Path(tempfile.mkdtemp(prefix="build-", dir=str(cache)))
+        work = cache / f"php-manager-build-{tx[:12]}"
+        work.mkdir(mode=0o700)
     backup = Backup(m, "install")
     backup.snapshot_service(f"php-src-{version}-fpm.service")
     backup.snapshot(prefix)
     backup.snapshot(m.p(f"/etc/systemd/system/php-src-{version}-fpm.service"))
-    backup.save()  # persisted before download/build/install
-    tmp_prefix = prefix.parent / f".php-{version}.tmp-{os.getpid()}"
+    backup_id = backup.save()  # persisted before download/build/install
+    pre = Backup(m, "pre-rollback")
+    pre.snapshot_service(f"php-src-{version}-fpm.service")
+    pre.snapshot(prefix)
+    pre.snapshot(m.p(f"/etc/systemd/system/php-src-{version}-fpm.service"))
+    pre_id = pre.save()
+    journal = {
+        "schema": 1, "kind": "rollback-journal",
+        "transaction_id": tx, "recovery_transaction_id": None,
+        "backup_id": backup_id, "pre_rollback_id": pre_id,
+        "transaction_kind": "install",
+        "host_id": host_identity(m), "phase": "install-prepared",
+        "pid": os.getpid(),
+        "created_at": datetime.now(timezone.utc).isoformat()}
+    journal = m.write_journal(journal)
+    m._journal_active = True
+
+    def set_phase(phase):
+        journal["phase"] = phase
+        m.write_journal(journal)
+
+    tmp_prefix = prefix.parent / f".php-{version}.tmp-{tx[:12]}"
     try:
         print(m.t("info_downloading", version=version))
         tarball = work / f"php-{version}.tar.xz"
@@ -4219,7 +5045,9 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         run_as_build_user(
             m, ["tar", "--no-same-owner", "--no-same-permissions",
                 "-xJf", str(tarball), "-C", str(work)],
-            cwd=work, env=_build_env(work))
+            cwd=work, env=_build_env(work), budget=budget,
+            work_dir=work, quota_bytes=2 * 1024 ** 3,
+            quota_inodes=300000, label="extract PHP")
         if drop and not m.sandbox:
             chown_tree_no_follow(work, user)
         help_out = m.capture(
@@ -4239,24 +5067,36 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
                 skipped.append(flag)
         if skipped:
             print("Skipped optional flags: " + ", ".join(skipped))
-        if jobs is None:
-            jobs = max(1, min(4, os.cpu_count() or 2))
-        if not 1 <= jobs <= 16:
-            raise ManagerError("jobs must be between 1 and 16", 2)
+        set_phase("install-building")
         print(m.t("info_building", version=version, jobs=jobs, user=user))
         env = _build_env(work)
         run_as_build_user(m, ["./configure", f"--prefix={prefix}",
                               f"--with-config-file-path={prefix}/etc",
                               f"--with-config-file-scan-dir={prefix}/etc/conf.d"]
-                          + flags, cwd=source_dir, env=env)
-        run_as_build_user(m, ["make", f"-j{jobs}"], cwd=source_dir, env=env)
+                          + flags, cwd=source_dir, env=env,
+                          budget=budget, work_dir=work,
+                          quota_bytes=3 * 1024 ** 3,
+                          quota_inodes=400000, label="configure PHP")
+        run_as_build_user(m, ["make", f"-j{jobs}"], cwd=source_dir,
+                          env=env, budget=budget, work_dir=work,
+                          quota_bytes=3 * 1024 ** 3,
+                          quota_inodes=400000, label="build PHP")
         if run_tests:
+            # Full test suite only on explicit --run-tests, never
+            # automatically on production.
             run_as_build_user(
-                m, ["make", "test"], cwd=source_dir,
-                env={**env, "NO_INTERACTION": "1", "REPORT_EXIT_STATUS": "1"})
+                m, ["make", f"-j{jobs}", "test"], cwd=source_dir,
+                env={**env, "NO_INTERACTION": "1",
+                     "REPORT_EXIT_STATUS": "1"},
+                budget=budget, work_dir=work,
+                quota_bytes=3 * 1024 ** 3, quota_inodes=400000,
+                label="PHP test suite")
         stage = work / "stage"
         run_as_build_user(m, ["make", "install", f"INSTALL_ROOT={stage}"],
-                          cwd=source_dir, env=env)
+                          cwd=source_dir, env=env, budget=budget,
+                          work_dir=work, quota_bytes=3 * 1024 ** 3,
+                          quota_inodes=400000, label="stage PHP")
+        set_phase("install-staged")
         staged_prefix = stage / str(prefix).lstrip("/")
         # SEC-015: root writes into the build-user-owned stage are
         # fd-relative O_NOFOLLOW; a planted symlink cannot redirect
@@ -4289,9 +5129,18 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
                 _write_stage_file(etc_fd, "php.ini", ini_data)
             finally:
                 os.close(etc_fd)
+            # SEC-019: bind the marker to the exact binaries that
+            # will later be executed as root.
+            binary_hashes = {}
+            for rel in ("bin/php", "sbin/php-fpm", "bin/phpize",
+                        "bin/php-config"):
+                tool = staged_prefix / rel
+                if tool.is_file() and not tool.is_symlink():
+                    binary_hashes[rel] = file_digest(tool)
             marker = {"version": version, "sha256": release["sha256"],
                       "source": url,
                       "supported": release.get("supported"),
+                      "binary_hashes": binary_hashes,
                       "installed_at": datetime.now(
                           timezone.utc).isoformat(),
                       "skipped_flags": skipped}
@@ -4325,24 +5174,45 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
                                + "; ".join(problems[:10]), 4)
         os.rename(tmp_prefix, prefix)
         fsync_dir(prefix.parent)
+        set_phase("install-swapped")
         actual = m._php_version_of(prefix / "bin" / "php")
         if actual != version:
             raise ManagerError(
                 f"Installed binary reports {actual}, expected {version}")
+        set_phase("install-configuring")
         setup_fpm(m, version, backup=backup)
         apply_tune(m, version)
-    except Exception:
-        if tmp_prefix.exists():
-            m.remove_system_path(tmp_prefix)
-        if prefix.exists() or prefix.is_symlink():
-            # This run created the prefix (it did not exist at entry):
-            # roll back so no half-installed version stays.
-            backup.save()
-            restore_backup(m, backup.id)
+        set_phase("committed")
+    except BaseException:
+        # SEC-023: any interruption (error, SIGTERM/SIGHUP via the
+        # handler below, KeyboardInterrupt) restores the exact
+        # pre-install state; SIGKILL leaves the journal for recover.
+        try:
+            recovery_tx = uuid.uuid4().hex
+            journal["recovery_transaction_id"] = recovery_tx
+            journal["phase"] = "recovering"
+            m.write_journal(journal)
+            restore_backup(m, pre_id, _is_recovery=True,
+                           _transaction_id=recovery_tx,
+                           _journal=journal)
+            journal["phase"] = "recovered"
+            m.write_journal(journal)
+            m.clear_journal()
+        except Exception:
+            journal["phase"] = "recovery-failed"
+            try:
+                m.write_journal(journal)
+            except Exception:
+                pass
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    backup_id = backup.save()
+        if tmp_prefix.exists() or tmp_prefix.is_symlink():
+            try:
+                m.remove_system_path(tmp_prefix)
+            except Exception:
+                pass
+    m.clear_journal()
     print(m.t("backup_created", id=backup_id))
     print(m.t("info_installed", version=version, path=prefix))
     m.log("install", version)
@@ -4425,19 +5295,48 @@ def switch_cli(m, version_or_binary, record_backup=True,
 
 
 def _check_parity(m, target_version, current_sockets, allow_missing):
+    """SEC-020: extension parity for every source version behind the
+    site's current sockets, custom pool sockets included. A socket
+    whose source cannot be identified fails closed instead of
+    silently skipping the gate."""
     if allow_missing:
         return
-    for row in m.installed():
-        if row["version"] == target_version or not row["verified"]:
+    sources = set()
+    for socket in current_sockets:
+        pool = m.pool_for_socket(socket)
+        if pool and pool["version"]:
+            sources.add(pool["version"])
             continue
-        if m.socket_path(row["version"]) in current_sockets:
-            missing = m.missing_extensions(row["version"], target_version)
-            if missing:
-                raise ManagerError(m.t("err_missing_ext_block",
-                                       list=", ".join(missing)), 3)
+        matched = False
+        for row in m.installed():
+            if row["verified"] and \
+                    m.socket_path(row["version"]) == socket:
+                sources.add(row["version"])
+                matched = True
+        if not matched:
+            raise ManagerError(
+                f"Cannot identify PHP version behind socket "
+                f"{socket}; extension parity cannot be verified. "
+                "Refusing to switch (pass "
+                "--allow-missing-extensions to override explicitly)",
+                3)
+    for source in sorted(sources):
+        if source == target_version:
+            continue
+        row = m.find_installed(source)
+        if not row:
+            raise ManagerError(
+                f"Source PHP {source} is not a verified install; "
+                "extension parity cannot be verified. Refusing to "
+                "switch (pass --allow-missing-extensions to "
+                "override explicitly)", 3)
+        missing = m.missing_extensions(row["version"], target_version)
+        if missing:
+            raise ManagerError(m.t("err_missing_ext_block",
+                                   list=", ".join(missing)), 3)
 
 
-def switch_site(m, site_name, version, pool="www", allow_missing=False,
+def switch_site(m, site_name, version, pool=None, allow_missing=False,
                 verify_url=None):
     m.preflight_mutating(need_nginx=True)
     row = m.find_installed(version)
@@ -4454,8 +5353,40 @@ def switch_site(m, site_name, version, pool="www", allow_missing=False,
               if t.startswith("unix:") or re.match(r"127\.0\.0\.1:\d+", t)]
     if not direct or len(direct) != len(site["fastcgi_pass"]):
         raise ManagerError(m.t("err_unsupported_site", site=site_name), 3)
-    _check_parity(m, version,
-                  {t.replace("unix:", "") for t in direct}, allow_missing)
+    current_sockets = {t.replace("unix:", "") for t in direct}
+    _check_parity(m, version, current_sockets, allow_missing)
+    # SEC-021: preserve the site's pool identity by default. The
+    # source pool comes from the socket's real pool config; bulk
+    # switches therefore keep per-site user/group isolation instead
+    # of collapsing every site onto www-data.
+    source_pools = [m.pool_for_socket(sock) for sock in current_sockets]
+    source_pools = [entry for entry in source_pools if entry]
+    explicit_pool = pool is not None
+    if pool is None:
+        names = {entry["name"] for entry in source_pools}
+        if len(names) > 1:
+            raise ManagerError(
+                f"Site {site_name} uses multiple pools "
+                f"{sorted(names)}; switch it manually with --pool", 3)
+        pool = names.pop() if names else "www"
+    source_identity = {(entry["user"], entry["group"])
+                       for entry in source_pools
+                       if entry["name"] == pool}
+    target_entry = m.pool_entry(version, pool)
+    if target_entry is None and not m.dry_run:
+        # Migrate pools (same name/user/group) before switching.
+        source_version = source_pools[0]["version"] \
+            if source_pools else None
+        setup_fpm(m, version, pools_from=source_version)
+        target_entry = m.pool_entry(version, pool)
+    if target_entry is not None and source_identity \
+            and (target_entry["user"], target_entry["group"]) \
+            not in source_identity and not explicit_pool:
+        raise ManagerError(
+            f"Target pool {pool} for PHP {version} runs as "
+            f"{target_entry['user']}:{target_entry['group']}, source "
+            f"pool runs as {sorted(source_identity)}; refusing to "
+            "break pool isolation", 3)
     new_socket = m.socket_path(version, pool)
     real_file = Path(site["real_file"])
     text = real_file.read_text(encoding="utf-8", errors="replace")
@@ -4489,6 +5420,10 @@ def switch_site(m, site_name, version, pool="www", allow_missing=False,
         mode = real_file.stat().st_mode & 0o7777
         m.write_system_file(real_file, new_text, mode)
         m.nginx_test_and_reload()
+        if not m.sandbox and not Path(new_socket).exists():
+            raise ManagerError(
+                f"Target FPM socket {new_socket} does not exist "
+                "after switch; rolling back", 4)
         if verify_url and not m.sandbox:
             # Nginx reload is graceful: old workers may serve briefly.
             deadline = time.time() + 10
@@ -4514,6 +5449,39 @@ def switch_site(m, site_name, version, pool="www", allow_missing=False,
               version=version, socket=new_socket))
     m.log("switch-site", f"{site['server_name']}->{version}")
     return backup_id
+
+
+def switch_all_sites(m, version, allow_missing=False):
+    """SEC-021 + low-resource: switch websites one at a time,
+    preserving each site's pool, verifying each before continuing.
+    A failure stops the bulk run and reports exactly which sites
+    already moved; remaining sites are untouched."""
+    sites = m.parse_sites()
+    seen = {}
+    for site in sites:
+        name = site["server_name"].split()[0] \
+            if site["server_name"] else Path(site["file"]).name
+        if name in seen and seen[name] != site["file"]:
+            raise ManagerError(
+                f"Duplicate server_name {name} in {seen[name]} and "
+                f"{site['file']}; refusing bulk switch, switch "
+                "sites individually", 3)
+        seen[name] = site["file"]
+    done = []
+    for name in seen:
+        try:
+            switch_site(m, name, version,
+                        allow_missing=allow_missing)
+        except Exception as exc:
+            raise ManagerError(
+                f"Bulk switch stopped at site {name}: {exc}. "
+                f"Already switched and verified: "
+                f"{', '.join(done) or 'none'}. Remaining sites "
+                "were not touched.", 4) from exc
+        done.append(name)
+        print(f"Site {name} switched and verified "
+              f"({len(done)}/{len(seen)}).")
+    return done
 
 
 def create_site(m, name, docroot, port, version):
@@ -4853,10 +5821,23 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
             f"https://pecl.php.net/rest/r/{name.lower()}/stable.txt",
             headers={"User-Agent": "php-manager/1.0"})
         with urllib.request.urlopen(request, timeout=30) as response:
+            if not response.geturl().startswith("https://pecl.php.net/"):
+                raise ManagerError("Refusing PECL stable redirect "
+                                   "outside pecl.php.net", 5)
             pin = response.read(100).decode().strip()
         if not re.fullmatch(r"[0-9][0-9A-Za-z.-]*", pin):
             raise ManagerError(f"PECL stable version lookup failed: {pin}")
     url = f"https://pecl.php.net/get/{name}-{pin}.tgz"
+    budget = None
+    if not m.sandbox:
+        budget = resource_budget(peak_bytes=PECL_PEAK_BYTES)
+        if not budget["ok"]:
+            raise ManagerError(budget["reason"], 3)
+    if not expected_sha256:
+        print("Warning: PECL tarball has no operator-pinned SHA-256; "
+              "trust anchor is TLS to pecl.php.net + exact size + "
+              "package.xml MD5. The downloaded SHA-256 is recorded "
+              "in the backup manifest.")
     user, drop = build_user()
     if drop and not m.sandbox:
         work = Path(tempfile.mkdtemp(
@@ -4904,7 +5885,7 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
             if not response.geturl().startswith("https://pecl.php.net/"):
                 raise ManagerError("Refusing PECL redirect outside "
                                    "pecl.php.net", 5)
-            size, _digest = copy_stream_verified(
+            size, tarball_digest = copy_stream_verified(
                 response, tarball, expected_sha256=expected_sha256,
                 max_size=256 * 1024 * 1024)
         if size != meta_size:
@@ -4916,7 +5897,9 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
         run_as_build_user(
             m, ["tar", "--no-same-owner", "--no-same-permissions",
                 "-xzf", str(tarball), "-C", str(work)],
-            cwd=work, env=_build_env(work))
+            cwd=work, env=_build_env(work), budget=budget,
+            work_dir=work, quota_bytes=1024 ** 3,
+            quota_inodes=200000, label="extract PECL")
         source = work / f"{name}-{pin}"
         if not source.is_dir() or source.is_symlink():
             candidates = [d for d in work.iterdir()
@@ -4930,15 +5913,25 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
         env = _build_env(work)
         phpize = m.prefix(version) / "bin" / "phpize"
         php_config = m.prefix(version) / "bin" / "php-config"
-        run_as_build_user(m, [str(phpize)], cwd=source, env=env)
+        run_as_build_user(m, [str(phpize)], cwd=source, env=env,
+                          budget=budget, work_dir=work,
+                          quota_bytes=1024 ** 3, quota_inodes=200000,
+                          label="phpize PECL")
         run_as_build_user(
             m, ["./configure", f"--with-php-config={php_config}"],
-            cwd=source, env=env)
-        jobs = max(1, min(4, os.cpu_count() or 2))
-        run_as_build_user(m, ["make", f"-j{jobs}"], cwd=source, env=env)
+            cwd=source, env=env, budget=budget, work_dir=work,
+            quota_bytes=1024 ** 3, quota_inodes=200000,
+            label="configure PECL")
+        # Low-resource default: one job, always.
+        run_as_build_user(m, ["make", "-j1"], cwd=source, env=env,
+                          budget=budget, work_dir=work,
+                          quota_bytes=1024 ** 3, quota_inodes=200000,
+                          label="build PECL")
         stage = work / "stage"
         run_as_build_user(m, ["make", "install", f"INSTALL_ROOT={stage}"],
-                          cwd=source, env=env)
+                          cwd=source, env=env, budget=budget,
+                          work_dir=work, quota_bytes=1024 ** 3,
+                          quota_inodes=200000, label="stage PECL")
         # Validate the stage, then install only the expected .so.
         problems = scan_stage(stage, m.prefix(version))
         if problems:
@@ -4959,6 +5952,7 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256=None):
             raise ManagerError("PECL artifact rejected (hardlink/setuid)", 4)
         digest = file_digest(so)
         backup = Backup(m, "pecl")
+        m.log("pecl-tarball", f"{name}-{pin} sha256={tarball_digest}")
         backup.snapshot_service(m.unit_name(version))
         target = ext_dir / f"{name.lower()}.so"
         backup.snapshot(target)
@@ -5405,7 +6399,8 @@ def interactive(m):
     if not saved_lang() and not getattr(m, "lang_explicit", False):
         choice = input(m.t("prompt_lang")).strip()
         m.lang = "vi" if choice == "2" else "en"
-        save_lang(m.lang)
+        if not m.dry_run:
+            save_lang(m.lang)
     print(m.t("app_title"))
     if m.sandbox:
         print(m.t("warn_sandbox", root=m.root))
@@ -5443,9 +6438,7 @@ def interactive(m):
                 if ask_yes(m, "ask_switch_cli"):
                     switch_cli(m, release["version"])
                 if ask_yes(m, "ask_switch_sites"):
-                    for site in m.parse_sites():
-                        name = site["server_name"].split()[0]
-                        switch_site(m, name, release["version"])
+                    switch_all_sites(m, release["version"])
             elif choice == "3":
                 switch_cli(m, ask(m, "ask_version"))
             elif choice == "4":
@@ -5507,7 +6500,8 @@ def interactive(m):
             elif choice == "11":
                 selected = input(m.t("prompt_lang")).strip()
                 m.lang = "vi" if selected == "2" else "en"
-                save_lang(m.lang)
+                if not m.dry_run:
+                    save_lang(m.lang)
                 print(m.t("lang_saved", lang=m.lang))
             else:
                 print(m.t("cancelled"))
@@ -5557,7 +6551,9 @@ def build_parser(lang):
     p = add("switch-cli"); p.add_argument("version")
     p.add_argument("--allow-missing-extensions", action="store_true")
     p = add("switch-site"); p.add_argument("site"); p.add_argument("version")
-    p.add_argument("--pool", default="www")
+    p.add_argument("--pool", default=None,
+                   help="target pool (default: preserve the "
+                        "site's current pool user/group)")
     p.add_argument("--verify-url")
     p.add_argument("--allow-missing-extensions", action="store_true")
     p = add("create-site"); p.add_argument("name")
@@ -5576,6 +6572,9 @@ def build_parser(lang):
     p.add_argument("--max-children", type=int)
     p = add("backup"); p.add_argument("--json", action="store_true")
     p = add("backups"); p.add_argument("--json", action="store_true")
+    p = add("prune-backups")
+    p.add_argument("--keep", type=int, default=10)
+    p.add_argument("--confirm")
     p = add("rollback"); p.add_argument("backup_id")
     p.add_argument("--confirm", required=True,
                    help="must be ROLLBACK-<backup-id>")
@@ -5619,7 +6618,8 @@ def main(argv=None):
     mutating = args.command in {
         "dependencies", "install", "upgrade", "setup-fpm", "switch-cli",
         "switch-site", "create-site", "switch-worker",
-        "tune", "rollback", "retire", "backup", "recover"} or (
+        "tune", "rollback", "retire", "backup", "recover",
+        "prune-backups"} or (
         args.command == "extensions"
         and getattr(args, "action", None) in ("enable", "disable", "pecl"))
     try:
@@ -5673,29 +6673,42 @@ def main(argv=None):
                             allow_unsupported=args.allow_unsupported,
                             expected_sha256=args.expected_sha256)
             if args.switch_cli and not args.dry_run:
-                switch_cli(m, release["version"],
-                           allow_missing=args.allow_missing_extensions)
-            if args.switch_sites and not args.dry_run:
-                for site in m.parse_sites():
-                    switch_site(m, site["server_name"].split()[0],
-                                release["version"],
-                                allow_missing=args.allow_missing_extensions)
+                with journaled_mutation(m, "switch-cli"):
+                    switch_cli(m, release["version"],
+                               allow_missing=args.allow_missing_extensions)
+            if args.switch_sites:
+                if args.dry_run:
+                    for site in m.parse_sites():
+                        print(f"  [dry-run] switch site "
+                              f"{site['server_name']} to "
+                              f"{release['version']} preserving pool")
+                else:
+                    with journaled_mutation(m, "switch-sites"):
+                        switch_all_sites(
+                            m, release["version"],
+                            allow_missing=args.allow_missing_extensions)
         elif args.command == "setup-fpm":
             m.preflight_mutating()
-            setup_fpm(m, args.version, pools_from=args.pools_from)
+            with journaled_mutation(m, "setup-fpm"):
+                setup_fpm(m, args.version, pools_from=args.pools_from)
         elif args.command == "switch-cli":
             m.preflight_mutating()
-            switch_cli(m, args.version,
-                       allow_missing=args.allow_missing_extensions)
+            with journaled_mutation(m, "switch-cli"):
+                switch_cli(m, args.version,
+                           allow_missing=args.allow_missing_extensions)
         elif args.command == "switch-site":
-            switch_site(m, args.site, args.version, pool=args.pool,
-                        allow_missing=args.allow_missing_extensions,
-                        verify_url=args.verify_url)
+            with journaled_mutation(m, "switch-site"):
+                switch_site(m, args.site, args.version, pool=args.pool,
+                            allow_missing=args.allow_missing_extensions,
+                            verify_url=args.verify_url)
         elif args.command == "create-site":
-            create_site(m, args.name, args.root_dir, args.port, args.version)
+            with journaled_mutation(m, "create-site"):
+                create_site(m, args.name, args.root_dir, args.port,
+                            args.version)
         elif args.command == "switch-worker":
-            switch_worker(m, args.file, args.version,
-                          allow_missing=args.allow_missing_extensions)
+            with journaled_mutation(m, "switch-worker"):
+                switch_worker(m, args.file, args.version,
+                              allow_missing=args.allow_missing_extensions)
         elif args.command == "extensions":
             if args.action == "list":
                 print(", ".join(m.extensions(args.version)))
@@ -5710,17 +6723,21 @@ def main(argv=None):
                 if not args.extension:
                     parser.error("extension name required")
                 m.preflight_mutating()
-                set_extension(m, args.version, args.extension,
-                              args.action == "enable")
+                with journaled_mutation(m, "extension"):
+                    set_extension(m, args.version, args.extension,
+                                  args.action == "enable")
             elif args.action == "pecl":
                 if not args.extension:
                     parser.error("extension name required")
                 m.preflight_mutating()
-                install_pecl(m, args.version, args.extension,
-                             expected_sha256=args.sha256)
+                with journaled_mutation(m, "pecl"):
+                    install_pecl(m, args.version, args.extension,
+                                 expected_sha256=args.sha256)
         elif args.command == "tune":
             m.preflight_mutating()
-            apply_tune(m, args.version, max_children=args.max_children)
+            with journaled_mutation(m, "tune"):
+                apply_tune(m, args.version,
+                           max_children=args.max_children)
         elif args.command == "backup":
             backup = Backup(m, "manual")
             for path in ("/etc/nginx", "/etc/php", "/etc/systemd/system",
@@ -5750,7 +6767,16 @@ def main(argv=None):
                 print(json.dumps(rows, indent=2))
             else:
                 for row in rows:
-                    print(row["id"], row.get("created_at", ""))
+                    print(row["id"], row.get("created_at", ""),
+                          f"{row.get('size_bytes', 0) // MIB} MiB")
+                usage = backup_usage(m)
+                print(f"Total: {usage['count']} backup(s), "
+                      f"{usage['total_bytes'] // MIB} MiB"
+                      + (" (WARNING: over half of free disk; "
+                         "consider prune-backups)" if usage["warn"]
+                         else ""))
+        elif args.command == "prune-backups":
+            prune_backups(m, keep=args.keep, confirm=args.confirm)
         elif args.command == "rollback":
             if args.confirm != f"ROLLBACK-{args.backup_id}":
                 raise ManagerError(m.t("err_confirm"), 3)
@@ -5760,9 +6786,18 @@ def main(argv=None):
         elif args.command == "recover":
             recover_transaction(m)
         elif args.command == "retire":
-            retire_old(m, args.version, args.policy, confirm=args.confirm,
-                       allow_apt_remove=args.allow_apt_remove,
-                       mask=args.mask)
+            if args.policy == "remove":
+                # APT/managed remove journal themselves.
+                retire_old(m, args.version, args.policy,
+                           confirm=args.confirm,
+                           allow_apt_remove=args.allow_apt_remove,
+                           mask=args.mask)
+            else:
+                with journaled_mutation(m, "retire"):
+                    retire_old(m, args.version, args.policy,
+                               confirm=args.confirm,
+                               allow_apt_remove=args.allow_apt_remove,
+                               mask=args.mask)
         elif args.command == "health":
             report = health(m)
             if args.json:

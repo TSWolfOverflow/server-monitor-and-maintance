@@ -67,3 +67,8 @@ package hay xóa theo wildcard. Managed hosting/control panel bị phát
 hiện và dừng. Kiểm thử staging, backup và xác minh rollback trước
 production. Không đưa log, `.env`, khóa hoặc cấu hình máy chủ thật lên
 repo công khai.
+
+Low-resource là chế độ mặc định: build PHP/PECL một luồng, ưu tiên
+CPU/IO thấp, giám sát liên tục cây tiến trình, từ chối build khi RAM
+không đủ an toàn thay vì cố build. Xem `docs/php-manager.md` và
+`docs/security-audit-2026-12-22.md` (SEC-019..025).

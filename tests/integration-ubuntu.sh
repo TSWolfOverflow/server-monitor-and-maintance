@@ -17,6 +17,10 @@
 set -euo pipefail
 [[ "${PHP_MANAGER_INTEGRATION:-}" == "1" ]] || {
   echo "Set PHP_MANAGER_INTEGRATION=1 on a disposable test host."; exit 2; }
+[ -f /etc/php-manager-integration-host ] || {
+  echo "Refusing: missing disposable-host marker /etc/php-manager-integration-host"
+  echo "Create it only on a throwaway test machine, never production."
+  exit 2; }
 [[ $EUID -eq 0 ]] || { echo "Run as root on the test host."; exit 2; }
 OLD="${OLD_VERSION:?OLD_VERSION required}"
 NEW="${NEW_VERSION:?NEW_VERSION required}"

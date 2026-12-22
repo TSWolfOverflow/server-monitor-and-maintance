@@ -7,6 +7,10 @@ set -euo pipefail
 [ "${PHP_MANAGER_INTEGRATION:-}" = "1" ] || {
   echo "Refusing: set PHP_MANAGER_INTEGRATION=1 on a disposable host"; exit 2; }
 [ "$(id -u)" = "0" ] || { echo "Must run as root"; exit 2; }
+[ -f /etc/php-manager-integration-host ] || {
+  echo "Refusing: missing disposable-host marker /etc/php-manager-integration-host"
+  echo "Create it only on a throwaway test machine, never production."
+  exit 2; }
 OLD="${OLD:-8.3.6}"; NEW="${NEW:?set NEW=<managed php version>}"
 cd "$(dirname "$0")/.."
 M="python3 scripts/ubuntu-nginx/php-manager.py --lang en"

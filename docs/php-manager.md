@@ -137,3 +137,55 @@ benchmark claim; measure your workload before/after.
   does not roll back application data or databases.
 - No automatic purge, no wildcard deletion, no production deployment.
   Test on staging first.
+
+## Low-resource mode (default) / Che do tai nguyen thap (mac dinh)
+
+Low-resource is the default, not an option. Builds (PHP and PECL)
+run **one job** by default at low CPU/IO priority (`nice`/`ionice`)
+inside a monitored process group. The tool detects effective CPUs
+(affinity + cgroup quota), MemAvailable, swap, cgroup memory
+limit/current, load, PSI, disk bytes and inodes. Explicit `--jobs N`
+is capped by CPU/RAM budget and the cap is printed. If RAM after a
+service reserve (256-384 MiB) cannot cover the compiler peak, the
+build is **refused** with the trusted-package alternative; the tool
+never creates swap, tunes the kernel, or stops websites/databases
+to make room. During a build it monitors process-group RSS,
+MemAvailable, work-dir size/inodes and disk headroom continuously:
+pressure pauses the build group (SIGSTOP), hard limits abort it
+safely (SIGTERM group, grace, SIGKILL group). Download, extraction,
+log and temp sizes are capped; the full PHP test suite only runs
+with explicit `--run-tests`, never automatically.
+
+FPM sizing uses an aggregate RAM budget across all versions, pools
+and per-master OPcache: no fixed minimum worker count (small
+machines get `pm.max_children = 1`, ondemand, smaller OPcache).
+Websites are switched one at a time, preserving each site's pool
+user/group, verifying each before continuing. Backups are never
+auto-deleted; `backups` reports total size and `prune-backups`
+(keep newest N, journal-referenced backups protected) only deletes
+with `--confirm PRUNE`.
+
+## Production safety (SEC-019..025)
+
+- Only verified PHP binaries are executed: managed installs are
+  root-owned, non-writable trees with SHA-256 of `bin/php`,
+  `sbin/php-fpm`, `bin/phpize`, `bin/php-config` in the marker;
+  APT binaries must be root-owned regular files owned by the exact
+  `php<branch>-cli` package reporting a version in that branch.
+  Unknown binaries are listed, never executed.
+- Extension parity covers custom pool sockets and fails closed
+  when a socket's source PHP cannot be identified
+  (`--allow-missing-extensions` overrides explicitly).
+- Bulk site switching preserves per-pool user/group isolation.
+- `--dry-run` changes nothing (filesystem, packages, services,
+  journal, user config); it may run read-only queries and verified
+  PHP binaries.
+- The whole install and every mutating command run under the
+  HMAC journal; SIGKILL/SSH-loss leaves the journal and
+  `php-manager recover` restores the exact pre-command state.
+- Supply chain: php.net/PECL only, redirect host pinned, SHA-256
+  verified (PECL pin recommended; unpinned PECL warns and records
+  the downloaded hash), APT with insecure repositories refused and
+  third-party sources/hooks audited and warned, subprocess
+  environment allowlisted. No third-party repositories are added,
+  no remote scripts are executed, no server data is sent out.

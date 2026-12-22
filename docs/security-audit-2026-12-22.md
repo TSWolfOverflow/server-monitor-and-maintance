@@ -199,3 +199,100 @@ Base remote `main`: `a6bbb437963ce38b164c5dc26efa49178559bee8` (SEC-001..008), t
 - GPG verify vẫn tùy chọn theo keyring người dùng cung cấp (như V1).
 - Managed hosting thật, production, nhánh/OS/web server khác, full
   `make test`, benchmark: NOT_RUN như V1.
+
+## SEC-019..025 + Low Resource (baseline 59d07d1c)
+
+Ưu tiên: an toàn máy chủ > ổn định dịch vụ > cập nhật PHP > tốc độ.
+Không tuyên bố production-ready; xem PASS/BLOCKED/NOT_RUN bên dưới.
+
+- SEC-019 PASS: chỉ thực thi binary đã xác minh. Managed: tree
+  root-owned không group/other-writable (prefix/bin/sbin/etc/conf.d/
+  pool.d), marker ghi SHA-256 bin/php, sbin/php-fpm, bin/phpize,
+  bin/php-config và verify mỗi lần inventory; bản cài cũ được đóng
+  dấu hash ở setup-fpm sau khi qua cổng ownership. APT: regular
+  file root-owned, package đúng php<branch>-cli, version đúng
+  branch. default_cli không còn exec alternatives target lạ
+  (unverified=True, version=None); prefix match theo path component.
+- SEC-020 PASS: parity map socket -> pool config -> source version,
+  gồm custom pool socket; socket không rõ nguồn fail-closed trừ
+  --allow-missing-extensions tường minh.
+- SEC-021 PASS: switch-site mặc định giữ pool name/user/group của
+  site, migrate pool đích cùng identity, verify socket đích;
+  socket_path pool-aware cho cả APT; bulk switch từng site một,
+  verify từng site, dừng + báo site đã chuyển khi lỗi, trùng
+  server_name bị từ chối bulk.
+- SEC-022 PASS: install dry-run return trước mọi mkdir/chmod;
+  interactive không ghi config khi dry-run; recover dry-run chỉ in
+  kế hoạch; lưới _is_mutating_command mở rộng (apt-mark, dpkg,
+  apt-get download, tar -x, make, runuser...); dry-run switch-sites
+  in kế hoạch. Dry-run vẫn chạy lệnh đọc + binary đã verified.
+- SEC-023 PASS: journal cho toàn bộ install (prepared/building/
+  staged/swapped/configuring/committed, work/tmp tên theo
+  transaction ID, cleanup derived-only) và mọi lệnh mutation qua
+  journaled_mutation (setup-fpm/switch-*/create-site/extension/
+  pecl/tune/retire-disable). SIGHUP/SIGTERM khôi phục pre-state;
+  SIGKILL để journal, recover khôi phục exact pre-state (test
+  SIGKILL thật trong sandbox subprocess).
+- SEC-024 PASS: bỏ hẳn sudoers test (không cần nữa), trap cleanup
+  user/tmp, từ chối nếu sec-sudo đã tồn tại, bản copy test ở
+  mktemp, marker disposable-host bắt buộc cho mọi real-host
+  script, assert cuối không tồn dư user/sudoers/tmp.
+- SEC-025 PASS: PECL stable redirect pin host; PECL không pin
+  cảnh báo + ghi SHA-256 đã tải vào log; APT
+  AllowInsecureRepositories=false, Verify-Peer/Host=true, audit
+  sources/hooks ngoài Ubuntu chính thức và cảnh báo; env subprocess
+  allowlist (LD_PRELOAD/LD_AUDIT/PHPRC... không lọt); discovery
+  fallback cache đã validate khi mạng lỗi, SHA vẫn verify khi tải.
+  Không thêm repo bên thứ ba, không remote script, không gửi dữ
+  liệu máy chủ ra ngoài. Build script chạy unprivileged, không
+  sandbox mạng (ghi rõ giới hạn).
+
+### Low Resource (mặc định)
+
+Build PHP/PECL mặc định 1 job, nice 10 + ionice idle, process group
+riêng, giám sát liên tục RSS cây tiến trình/MemAvailable/PSI/disk/
+inode/work-dir quota: áp lực thì SIGSTOP pause, vượt hard limit
+thì TERM group -> grace -> KILL group. Detect affinity + cgroup
+CPU quota, MemAvailable, swap, cgroup memory limit/current, load,
+disk bytes+inodes. --jobs tường minh bị cap theo budget và báo rõ.
+RAM sau reserve dịch vụ 256-384 MiB không đủ compiler peak ước
+lượng (PHP 640 MiB, PECL 512 MiB) thì từ chối build + đề xuất
+package APT đáng tin cậy; không tạo swap, không đổi kernel, không
+dừng website/database. Cap download/extract/log/temp/capture.
+Backup không tự xóa; prune-backups tường minh giữ newest N +
+journal-referenced. FPM/OPcache theo ngân sách RAM tổng hợp mọi
+version/pool, không sàn worker cố định (máy nhỏ: 1 child ondemand,
+OPcache nhỏ). Full PHP test suite chỉ khi --run-tests tường minh.
+
+### Bằng chứng vòng này
+
+- Unit: 88/88 PASS (69 cũ + 19 SEC-019..025/low-resource/SIGKILL).
+- Sandbox integration: PASS.
+- integration-security.sh: 11/11 PASS (regression SEC-009..014,
+  PECL pinned chạy 1 job dưới budget).
+- integration-security2.sh: 12/12 PASS (SEC-015..018 + SEC-024
+  residue assert; sec-sudo/sudoers không tồn tại sau chạy).
+- integration-low-resource.sh: 5/5 PASS (systemd-run scope thật
+  MemoryMax 256M/512M/1G + CPUQuota 100%: build bị từ chối an
+  toàn; run_limited abort process group vượt hard RSS; website
+  vẫn phục vụ).
+- Lỗi thật tìm thấy khi regression và đã sửa: pool.d mode 2770
+  khiến managed install bị coi unverified; journal lồng nhau chặn
+  chính transaction; non-root dry-run crash khi đọc cgroup/pool
+  conf không có quyền.
+
+### BLOCKED / NOT_RUN vòng này
+
+- BLOCKED: build PHP thật trong scope 2vCPU/2GiB và 4vCPU/4GiB,
+  đo peak RAM/CPU/IO/thời gian build và latency website khi build:
+  host cô lập đang bị việc khác chiếm RAM (MemAvailable ~0.8 GiB
+  trên 8 GiB), budget từ chối đúng thiết kế; không cố build bằng
+  mọi giá. Gate matrix 256/512/1024/2048/4096 MiB đã phủ bằng
+  unit + scope thật cho phía từ chối.
+- NOT_RUN: reboot thật, sudo binary thật, SIGKILL ngẫu nhiên/giữa
+  dpkg configure, maintainer-script failure thật, đầy đĩa/inode
+  thật giữa build (quota monitor đã test bằng RSS hog + unit),
+  mất SSH thật (SIGHUP handler + journal đã có, test SIGKILL),
+  website+database tải nặng đồng thời, nhiều PHP version song
+  song dưới cgroup thấp, production/managed hosting thật.
+- Chưa đủ bằng chứng để tuyên bố production-ready.

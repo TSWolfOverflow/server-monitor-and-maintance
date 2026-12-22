@@ -76,7 +76,9 @@ CONFIGURE_FLAGS = [
     ("--enable-ftp", False, "ftp"), ("--with-iconv", False, "iconv"),
 ]
 PANEL_MARKERS = ["/usr/local/cpanel", "/etc/psa", "/usr/local/directadmin",
-                 "/usr/local/hestia", "/www/server/panel", "/usr/local/CyberCP"]
+                 "/usr/local/hestia", "/www/server/panel", "/usr/local/CyberCP",
+                 "/etc/cloudpanel", "/usr/local/ispconfig",
+                 "/etc/webmin", "/usr/local/runcloud", "/etc/gridpane"]
 SERVICE_COMMANDS = {"systemctl", "nginx", "apt-get", "update-alternatives",
                     "supervisorctl", "dpkg-query", "dpkg", "apt-cache"}
 BACKUP_ID_RE = re.compile(r"\d{8}T\d{6}-[a-z][a-z-]*-\d+\Z")
@@ -629,7 +631,7 @@ class Manager:
 
     def check_no_panel(self):
         for marker in PANEL_MARKERS:
-            if self.p(marker).exists():
+            if self.p(marker).exists() or self.p(marker).is_symlink():
                 raise ManagerError(
                     self.t("err_managed_hosting", marker=marker), 3)
 
@@ -840,8 +842,12 @@ class Manager:
         row = self.find_installed(version)
         if not row:
             raise ManagerError(self.t("err_not_installed", version=version), 3)
-        out = self.capture([row["binary"], "-n", "-m"], check=False,
-                           timeout=30)
+        result = self.run([row["binary"], "-n", "-m"], check=False,
+                          capture=True, timeout=30)
+        if result.returncode != 0 or not result.stdout.strip():
+            raise ManagerError(
+                f"Cannot list extensions for PHP {version}", 4)
+        out = result.stdout
         mods = []
         for line in out.splitlines():
             line = line.strip()
@@ -853,11 +859,8 @@ class Manager:
     def missing_extensions(self, from_version, to_version):
         if not from_version or from_version == to_version:
             return []
-        try:
-            before = set(self.extensions(from_version))
-            after = set(self.extensions(to_version))
-        except ManagerError:
-            return []
+        before = set(self.extensions(from_version))
+        after = set(self.extensions(to_version))
         ignore = {"core", "standard", "spl", "reflection", "pcre", "date",
                   "libxml", "random", "hash", "json", "filter", "ctype",
                   "fileinfo", "tokenizer", "xml", "dom", "simplexml",
@@ -895,10 +898,9 @@ class Manager:
         if enabled.is_dir():
             files = [f for f in sorted(enabled.iterdir())
                      if f.is_file() or f.is_symlink()]
-        else:
-            confd = self.p("/etc/nginx/conf.d")
-            if confd.is_dir():
-                files = sorted(confd.glob("*.conf"))
+        confd = self.p("/etc/nginx/conf.d")
+        if confd.is_dir():
+            files += sorted(confd.glob("*.conf"))
         for entry in files:
             real = Path(os.path.realpath(entry))
             if not is_within(real, self.p("/etc/nginx")):
@@ -911,6 +913,8 @@ class Manager:
                 name = re.search(r"server_name\s+([^;]+);", block)
                 root = re.search(r"^\s*root\s+([^;]+);", block, re.M)
                 passes = re.findall(r"fastcgi_pass\s+([^;]+);", block)
+                passes += ["unix:" + sock for sock in re.findall(
+                    r"server\s+unix:([^;\s]+)", text)]
                 server_name = name.group(1).strip() if name else entry.name
                 docroot = root.group(1).strip() if root else None
                 composer_php = None
@@ -1403,8 +1407,7 @@ def restore_backup(m, backup_id):
                     result = m.run(
                         ["apt-get", "install", "-y"] + pins,
                         privileged=True, check=False, capture=True,
-                        env={**os.environ,
-                             "DEBIAN_FRONTEND": "noninteractive"})
+                        env=_build_env("/tmp"))
                     if result.returncode != 0 and not m.sandbox:
                         failures.append("apt reinstall failed: "
                                         + (result.stderr or "")[-500:])
@@ -1490,12 +1493,25 @@ def missing_packages(m, packages):
     return missing
 
 
+def _build_env(work):
+    return {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:"
+                    "/sbin:/bin",
+            "HOME": str(work), "TMPDIR": str(work),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "DEBIAN_FRONTEND": "noninteractive"}
+
+
 def build_user():
     if os.geteuid() != 0:
         return os.environ.get("USER") or str(os.getuid()), False
     sudo_user = os.environ.get("SUDO_USER")
     if sudo_user and sudo_user != "root":
-        return sudo_user, True
+        try:
+            import pwd
+            if pwd.getpwnam(sudo_user).pw_uid >= 1000:
+                return sudo_user, True
+        except Exception:
+            pass
     return "nobody", True
 
 
@@ -1536,8 +1552,8 @@ def scan_stage(stage, prefix):
             resolved = Path(os.path.normpath(
                 target if os.path.isabs(target)
                 else str(item.parent / target)))
-            if not (str(resolved).startswith(str(stage))
-                    or str(resolved).startswith(str(prefix))):
+            if not (is_within(resolved, stage)
+                    or is_within(resolved, prefix)):
                 problems.append(f"escaping symlink: {item} -> {target}")
     return problems
 
@@ -1622,8 +1638,8 @@ def secure_copy_tree(source, destination, allowed_prefix):
                 resolved = Path(os.path.normpath(
                     link if os.path.isabs(link)
                     else str(source / rel / link)))
-                if not (str(resolved).startswith(str(source))
-                        or str(resolved).startswith(str(allowed_prefix))):
+                if not (is_within(resolved, source)
+                        or is_within(resolved, allowed_prefix)):
                     raise ManagerError(
                         f"Staged escaping symlink rejected: {name} -> {link}",
                         4)
@@ -1743,6 +1759,7 @@ WantedBy=multi-user.target
 
 def setup_fpm(m, version, backup=None, pools_from=None, start=True):
     """Create per-version FPM config, pools and systemd unit; start it."""
+    m.preflight_mutating()
     row = m.find_installed(version)
     if not row or row["kind"] != "managed":
         raise ManagerError(m.t("err_not_installed", version=version), 3)
@@ -1764,6 +1781,9 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
     copied = []
     if pools_from:
         old = m.find_installed(pools_from)
+        if not old:
+            raise ManagerError(
+                m.t("err_not_installed", version=pools_from), 3)
         if old:
             if old["kind"] == "managed":
                 source_dir = m.prefix(pools_from) / "etc" / "pool.d"
@@ -1788,9 +1808,20 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
                     if not re.search(r"^security\.limit_extensions\s*=",
                                      text, re.M):
                         text += "\nsecurity.limit_extensions = .php\n"
+                    text = re.sub(r"^clear_env\s*=.*$", "clear_env = yes",
+                                  text, flags=re.M)
                     if not re.search(r"^clear_env\s*=", text, re.M):
                         text += "clear_env = yes\n"
-                    m.write_system_file(pool_dir / conf.name, text)
+                    text = re.sub(
+                        r"^security\.limit_extensions\s*=.*$",
+                        "security.limit_extensions = .php", text, flags=re.M)
+                    text = re.sub(r"^listen\.mode\s*=.*$",
+                                  "listen.mode = 0660", text, flags=re.M)
+                    if re.search(r"^user\s*=\s*root\s*$", text, re.M):
+                        raise ManagerError(
+                            f"Refusing FPM pool running as root: {conf}", 4)
+                    mode = min(conf.stat().st_mode & 0o777, 0o640)
+                    m.write_system_file(pool_dir / conf.name, text, mode)
                     copied.append(name)
     if "www" not in copied and not (pool_dir / "www.conf").exists():
         m.write_system_file(pool_dir / "www.conf",
@@ -1984,6 +2015,8 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         with opener.open(request, timeout=120) as response, \
                 open(tarball, "wb") as out:
             shutil.copyfileobj(response, out, 1024 * 1024)
+        if tarball.stat().st_size > 512 * 1024 * 1024:
+            raise ManagerError("PHP tarball too large", 5)
         if file_digest(tarball) != release["sha256"]:
             raise ManagerError(m.t("err_sha"), 4)
         if gpg_keyring:
@@ -1993,7 +2026,8 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
             with opener.open(sig_request, timeout=60) as response, \
                     open(signature, "wb") as out:
                 shutil.copyfileobj(response, out)
-            result = m.run(["gpg", "--keyring", gpg_keyring, "--verify",
+            result = m.run(["gpg", "--no-default-keyring", "--homedir",
+                            str(work), "--keyring", gpg_keyring, "--verify",
                             str(signature), str(tarball)],
                            check=False, capture=True)
             if result.returncode != 0:
@@ -2008,7 +2042,7 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         help_out = m.capture(
             (["runuser", "-u", user, "--"] if drop and not m.sandbox else [])
             + ["./configure", "--help"], cwd=source_dir,
-            env={**os.environ, "HOME": str(work)})
+            env=_build_env(work))
         flags, skipped = [], []
         for flag, required, _ext in CONFIGURE_FLAGS:
             name = flag.split("=")[0]
@@ -2027,7 +2061,7 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         if not 1 <= jobs <= 16:
             raise ManagerError("jobs must be between 1 and 16", 2)
         print(m.t("info_building", version=version, jobs=jobs, user=user))
-        env = {**os.environ, "HOME": str(work)}
+        env = _build_env(work)
         run_as_build_user(m, ["./configure", f"--prefix={prefix}",
                               f"--with-config-file-path={prefix}/etc",
                               f"--with-config-file-scan-dir={prefix}/etc/conf.d"]
@@ -2044,6 +2078,12 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         (staged_prefix / "etc" / "conf.d").mkdir(parents=True, exist_ok=True)
         shutil.copy2(source_dir / "php.ini-production",
                      staged_prefix / "etc" / "php.ini")
+        marker = {"version": version, "sha256": release["sha256"],
+                  "source": url, "supported": release.get("supported"),
+                  "installed_at": datetime.now(timezone.utc).isoformat(),
+                  "skipped_flags": skipped}
+        (staged_prefix / ".php-manager.json").write_text(
+            json.dumps(marker, indent=2) + "\n", encoding="utf-8")
         normalize_stage_modes(staged_prefix)
         problems = scan_stage(staged_prefix, prefix)
         if problems:
@@ -2076,12 +2116,6 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
             m.run(["chown", "-R", "root:root", str(tmp_prefix)],
                   privileged=True)
             m.run(["mv", str(tmp_prefix), str(prefix)], privileged=True)
-        marker = {"version": version, "sha256": release["sha256"],
-                  "source": url, "supported": release.get("supported"),
-                  "installed_at": datetime.now(timezone.utc).isoformat(),
-                  "skipped_flags": skipped}
-        m.write_system_file(prefix / ".php-manager.json",
-                            json.dumps(marker, indent=2) + "\n", 0o644)
         actual = m._php_version_of(prefix / "bin" / "php")
         if actual != version:
             raise ManagerError(
@@ -2091,9 +2125,9 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
     except Exception:
         if tmp_prefix.exists():
             m.remove_system_path(tmp_prefix)
-        if prefix.exists() and (prefix / ".php-manager.json").exists():
-            # Install reached the prefix but a later step failed: roll
-            # the whole install back so no half-installed version stays.
+        if prefix.exists() or prefix.is_symlink():
+            # This run created the prefix (it did not exist at entry):
+            # roll back so no half-installed version stays.
             backup.save()
             restore_backup(m, backup.id)
         raise
@@ -2108,6 +2142,8 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
 
 def switch_cli(m, version_or_binary, record_backup=True,
                allow_missing=False):
+    if record_backup:
+        m.preflight_mutating()
     if VERSION_RE.fullmatch(str(version_or_binary)):
         version = version_or_binary
         row = m.find_installed(version)
@@ -2220,6 +2256,10 @@ def switch_site(m, site_name, version, pool="www", allow_missing=False,
                 rf"\g<1>fastcgi_pass unix:{new_socket};", block)
             new_text = text.replace(block, new_block, 1)
             break
+    if new_text == text:
+        raise ManagerError(
+            "No fastcgi_pass replaced (directive may live in an "
+            "included snippet); refusing to report success", 3)
     backup = Backup(m, "switch-site")
     backup.snapshot(real_file)
     if m.dry_run:
@@ -2366,6 +2406,9 @@ def switch_worker(m, file_path, version, allow_missing=False):
     new_text = re.sub(r"/usr/bin/php\d+\.\d+\b", new_binary, new_text)
     if "default" in refs:
         new_text = re.sub(r"/usr/bin/php(?![\d.])", new_binary, new_text)
+    if not refs or new_text == text:
+        raise ManagerError(
+            f"No PHP reference replaced in {path}; refusing", 3)
     backup = Backup(m, "switch-worker")
     backup.snapshot(path)
     unit = path.name if path.suffix == ".service" else None
@@ -2416,6 +2459,7 @@ def extension_dir(m, version):
 
 
 def set_extension(m, version, extension, enable):
+    m.preflight_mutating()
     if not EXT_RE.fullmatch(extension):
         raise ManagerError(f"Invalid extension name: {extension}", 2)
     row = m.find_installed(version)
@@ -2470,6 +2514,7 @@ def set_extension(m, version, extension, enable):
 
 
 def install_pecl(m, version, extension):
+    m.preflight_mutating()
     name, _, pin = extension.partition(":")
     if not EXT_RE.fullmatch(name) or (pin and not re.fullmatch(
             r"[0-9][0-9A-Za-z.-]*", pin)):
@@ -2532,7 +2577,7 @@ def build_pecl_tarball(m, version, name, pin):
             source = candidates[0]
         if drop and not m.sandbox:
             m.run(["chown", "-R", f"{user}:", str(work)], privileged=True)
-        env = {**os.environ, "HOME": str(work)}
+        env = _build_env(work)
         phpize = m.prefix(version) / "bin" / "phpize"
         php_config = m.prefix(version) / "bin" / "php-config"
         run_as_build_user(m, [str(phpize)], cwd=source, env=env)
@@ -2625,7 +2670,9 @@ def apt_reverse_dependents(m, packages, branch):
     outside = set()
     for pkg in packages:
         out = m.capture(["apt-cache", "rdepends", "--installed",
-                         pkg["name"]], check=False)
+                         "--no-recommends", "--no-suggests",
+                         "--no-conflicts", "--no-breaks", "--no-replaces",
+                         "--no-enhances", pkg["name"]], check=False)
         for line in out.splitlines():
             name = line.strip().split()[0] if line.strip() else ""
             if name and name not in targets \
@@ -2641,8 +2688,11 @@ def simulate_apt_remove(m, packages, branch):
     names = [pkg["name"] for pkg in packages]
     if m.sandbox:
         return list(packages)
-    out = m.capture(["apt-get", "-s", "remove", "-y", "--"] + names,
-                    check=False)
+    result = m.run(["apt-get", "-s", "remove", "-y", "--"] + names,
+                   check=False, capture=True)
+    if result.returncode != 0:
+        raise ManagerError("APT removal simulation failed; refusing", 3)
+    out = result.stdout
     by_name = {pkg["name"]: pkg for pkg in packages}
     removed, outside = [], []
     for line in out.splitlines():
@@ -2656,6 +2706,10 @@ def simulate_apt_remove(m, packages, branch):
     if outside:
         raise ManagerError(m.t("err_apt_remove_blocked",
                                list=", ".join(sorted(outside))), 3)
+    if {pkg["name"] for pkg in removed} != set(names):
+        raise ManagerError(
+            "APT simulation did not remove exactly the target set; "
+            "refusing", 3)
     return removed
 
 def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
@@ -2681,11 +2735,13 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
             print(f"  systemctl disable --now {unit}"
                   + (" && systemctl mask " + unit if mask else ""))
             return None
-        m.service("disable", unit)
-        m.service("stop", unit)
-        if mask:
-            m.service("mask", unit)
-        backup_id = backup.save()
+        backup.save()
+        for action in ("disable", "stop") + (("mask",) if mask else ()):
+            result = m.service(action, unit)
+            if result.returncode != 0 and not m.sandbox \
+                    and m.systemd_running():
+                raise ManagerError(f"systemctl {action} {unit} failed", 4)
+        backup_id = backup.id
         print(m.t("backup_created", id=backup_id))
         print(m.t("info_disabled", version=version))
         m.log("disable", version)
@@ -2708,14 +2764,18 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
             print(m.t("dry_run"))
             print(f"  remove {prefix} and {unit_path}")
             return None
-        m.service("disable", unit)
-        m.service("stop", unit)
+        backup.save()
+        for action in ("disable", "stop"):
+            result = m.service(action, unit)
+            if result.returncode != 0 and not m.sandbox \
+                    and m.systemd_running():
+                raise ManagerError(f"systemctl {action} {unit} failed", 4)
         m.remove_system_path(unit_path)
         if not m.sandbox:
             m.run(["systemctl", "daemon-reload"], privileged=True,
                   check=False)
         m.remove_system_path(prefix)
-        backup_id = backup.save()
+        backup_id = backup.id
         print(m.t("info_removed", version=version, id=backup_id))
         m.log("remove", version)
         return backup_id
@@ -2745,12 +2805,17 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
     backup.snapshot(config_dir)
     backup.record_apt_removed(simulated)
     backup.save()  # manifest with exact pins exists before removal
-    m.service("disable", unit)
-    m.service("stop", unit)
+    for action in ("disable", "stop"):
+        result = m.service(action, unit)
+        if result.returncode != 0 and not m.sandbox and m.systemd_running():
+            raise ManagerError(f"systemctl {action} {unit} failed", 4)
+    socket_unit = f"php{branch}-fpm.socket"
+    m.service("disable", socket_unit)
+    m.service("stop", socket_unit)
     m.run(["apt-get", "remove", "-y", "--"]
           + [pkg["name"] for pkg in simulated],
           privileged=True,
-          env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+          env=_build_env("/tmp"))
     backup_id = backup.id
     print(m.t("info_removed", version=version, id=backup_id))
     m.log("remove-apt", version)
@@ -2759,6 +2824,9 @@ def retire_old(m, version, policy, confirm=None, allow_apt_remove=False,
 
 def health(m):
     report = {"ok": True, "checks": []}
+    if not m.installed():
+        return {"ok": False, "checks": [
+            {"name": "php installs", "ok": False, "detail": "none found"}]}
     for row in m.installed():
         if not row["verified"]:
             report["checks"].append(
@@ -3084,9 +3152,10 @@ def main(argv=None):
         args.command == "extensions"
         and getattr(args, "action", None) in ("enable", "disable", "pecl"))
     try:
-        if mutating and not args.dry_run:
+        if (mutating or args.command is None) and not args.dry_run:
             m.acquire_lock()
         if args.command is None:
+            m.preflight_mutating()
             return interactive(m)
         if args.command == "inventory":
             data = m.inventory()

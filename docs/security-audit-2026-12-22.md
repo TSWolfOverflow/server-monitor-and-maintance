@@ -42,6 +42,15 @@ Base remote `main`: `a6bbb437963ce38b164c5dc26efa49178559bee8`.
   mode setuid và ghi qua thư mục symlink trên host thật.
 - `switch_cli` từ chối binary ngoài danh sách verified.
 - Service action allowlist; daemon-reload trước khi restore service.
+- Health không còn báo OK khi có install unknown/không có install;
+  parity extension fail-closed khi binary lỗi; retire kiểm kết quả
+  systemctl, manifest ghi trước mutation, tắt cả socket unit APT;
+  simulation APT phải đúng tập đích và exit 0; interactive lấy lock +
+  preflight như CLI; pool copy ép `clear_env`/limit/mode, từ chối
+  pool root, giữ mode ≤0640; switch site/worker assert có thay đổi
+  thật; consumer scan gồm cả conf.d + upstream; panel markers mở
+  rộng; build env allowlist, `SUDO_USER` uid<1000 fallback `nobody`,
+  cap download, GPG homedir cô lập, marker ghi vào stage trước rename.
 
 ## Bằng chứng kiểm thử
 

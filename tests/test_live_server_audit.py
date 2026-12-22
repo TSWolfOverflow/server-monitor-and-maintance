@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import pathlib
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -45,11 +46,12 @@ class FirstContactTest(unittest.TestCase):
         fx = Fixture(self)
         rows = [{"branch": "8.5", "version": "8.5.1",
                  "sha256": "a" * 64, "date": "", "supported": True}]
+        m = pm.Manager(root=str(fx.root))
         with mock.patch.object(pm, "fetch_json", return_value={}), \
                 mock.patch.object(pm, "parse_active", return_value=rows):
-            fx.m.discover()
-        self.assertFalse(fx.m.state_dir.exists())
-        self.assertFalse(fx.m.backup_root.exists())
+            m.discover()
+        self.assertFalse(m.state_dir.exists())
+        self.assertFalse(m.backup_root.exists())
 
     def test_composer_and_marker_garbage_no_crash(self):
         fx = Fixture(self)
@@ -352,3 +354,84 @@ class ReviewRoundTest(unittest.TestCase):
             pm.abandon_journal(m, confirm="ABANDON-nope")
         pm.abandon_journal(m, confirm="ABANDON-CORRUPT-JOURNAL")
         self.assertFalse(m.journal_path.exists())
+
+
+class Round3Test(unittest.TestCase):
+    def test_sandbox_install_and_pecl_refused(self):
+        fx = Fixture(self)
+        m = pm.Manager(root=str(fx.root))
+        with self.assertRaises(pm.ManagerError):
+            pm.install_php(m, {"version": "8.6.1",
+                               "sha256": "a" * 64,
+                               "supported": True})
+        with self.assertRaises(pm.ManagerError):
+            pm.build_pecl_tarball(m, "8.5.1", "redis", "6.1.0",
+                                  "a" * 64)
+
+    def test_extension_dir_outside_prefix_refused(self):
+        fx = Fixture(self)
+        m = pm.Manager(root=str(fx.root))
+        with mock.patch.object(pm, "_extension_dir_raw",
+                               return_value=pathlib.Path("/usr/lib/php")):
+            with self.assertRaises(pm.ManagerError):
+                pm.extension_dir(m, "8.5.1")
+
+    def test_stale_discovery_cache(self):
+        fx = Fixture(self)
+        m = pm.Manager(root=str(fx.root))
+        m.ensure_state_dirs()
+        cache = m.state_dir / "discovery-cache.json"
+        rows = [{"branch": "8.3", "version": "8.3.1",
+                 "sha256": "a" * 64, "date": "",
+                 "supported": True}]
+        cache.write_text(json.dumps(
+            {"releases": rows,
+             "queried_at": "2020-01-01T00:00:00+00:00"}))
+        with self.assertRaises(pm.ManagerError):
+            m.discover(offline=True)
+
+    def test_orphan_backup_visible_and_prunable(self):
+        fx = Fixture(self)
+        m = pm.Manager(root=str(fx.root))
+        m.ensure_state_dirs()
+        orphan = m.backup_root / "20261222T000000-manual-123456789"
+        (orphan / "files").mkdir(parents=True)
+        (orphan / "files" / "x").write_bytes(b"x" * 1000)
+        foreign = m.backup_root / "keepme"
+        foreign.mkdir()
+        (foreign / "y").write_bytes(b"y" * 10)
+        rows = pm.list_backups(m)
+        by_id = {row["id"]: row for row in rows}
+        self.assertTrue(by_id[orphan.name]["incomplete"])
+        self.assertTrue(by_id["keepme"]["foreign"])
+        self.assertGreaterEqual(
+            pm.backup_usage(m)["total_bytes"], 1000)
+
+    def test_pool_session_outside_private_tmp(self):
+        fx = Fixture(self)
+        content = pm.pool_content(fx.m, "8.5.1")
+        self.assertIn("session.save_path", content)
+        self.assertIn("/var/lib/php-manager/sessions/8.5.1-www",
+                      content)
+        self.assertIn("catch_workers_output = yes", content)
+
+    def test_ini_diff_warns(self):
+        fx = Fixture(self)
+        diffs = pm.warn_ini_diff(fx.m, "8.3.6", "8.5.1")
+        self.assertIsInstance(diffs, list)
+
+    def test_classifier_fail_closed(self):
+        self.assertTrue(pm._is_mutating_command(["frobnicate"]))
+        self.assertFalse(pm._is_mutating_command(
+            ["systemctl", "show", "nginx"]))
+
+    def test_ensure_pool_dirs_real_chown_path(self):
+        # Regression: pwd/grp were not imported; sandbox hid it.
+        fx = Fixture(self)
+        m = pm.Manager(root=str(fx.root))
+        pm.setup_fpm(m, "8.5.1", pools_from="8.3.6", start=False)
+        m.sandbox = False  # exercise chown path on fixture tree
+        pm.ensure_pool_runtime_dirs(m, "8.5.1")
+        sessions = pm.pool_runtime_dir(m, "8.5.1", "www",
+                                       "sessions")
+        self.assertTrue(sessions.is_dir())

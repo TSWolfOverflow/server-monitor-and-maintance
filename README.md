@@ -45,7 +45,7 @@ Tài liệu:
 - [Đặc tả V1](docs/php-lifecycle-manager.md)
 - [Kiến trúc](docs/architecture.md) · [Ma trận hỗ trợ](docs/support-matrix.md)
 - [Báo cáo nghiệm thu](docs/acceptance-2026-12-22.md)
-- [Báo cáo security audit/hardening SEC-001..018](docs/security-audit-2026-12-22.md)
+- [Báo cáo security audit/hardening SEC-001..034 + live-server rounds](docs/security-audit-2026-12-22.md)
 - [Agent handoff](docs/agent-handoff.md)
 
 ## Kiểm thử
@@ -60,7 +60,7 @@ integration trên production.
 
 ## An toàn
 
-Inventory/audit chỉ đọc. Lệnh thay đổi hệ thống phải chạy root hoặc
+Inventory/health/discover không thay đổi cấu hình hệ thống (có thực thi PHP đã verify để liệt kê extension, chạy `nginx -t`/`php-fpm -tt`, discover có thể ghi cache). Lệnh thay đổi hệ thống phải chạy root hoặc
 `sudo` toàn bộ process (build vẫn hạ xuống `SUDO_USER`); non-root tự
 sudo từng lệnh bị từ chối. Không tự động tắt PHP cũ, đổi socket, purge
 package hay xóa theo wildcard. Managed hosting/control panel bị phát

@@ -6,6 +6,14 @@ Production remains NO-GO until disposable-VM acceptance passes
 (see acceptance-runbook-2026-12-22.md); this checklist is for a
 careful, reversible first test, not a production endorsement.
 
+Set the command first (there is no `php-manager` binary in
+PATH after clone; global flags like `--dry-run`/`--lang` must
+come BEFORE the subcommand):
+
+```bash
+M="python3 $PWD/scripts/ubuntu-nginx/php-manager.py"
+```
+
 ## Stage 0 - before touching the server
 
 - [ ] Full server snapshot/backup outside php-manager (provider
@@ -24,23 +32,23 @@ careful, reversible first test, not a production endorsement.
 
 ## Stage 1 - read-only first contact (no root)
 
-- [ ] `php-manager inventory --json` as a normal user; compare
+- [ ] `$M inventory --json` as a normal user; compare
       against Stage 0 records by hand. Note: inventory executes
       verified PHP binaries (`-v`/`-m`, loads configured
       extensions) - that is expected, unknown binaries are never
       executed.
-- [ ] `php-manager health --json`; every FAIL explained.
-- [ ] `php-manager discover` (network to php.net; writes nothing
+- [ ] `$M health --json`; every FAIL explained.
+- [ ] `$M discover` (network to php.net; writes nothing
       unless a state dir already exists).
-- [ ] `php-manager --dry-run plan` and `--dry-run` variants of
+- [ ] `$M --dry-run plan` and `--dry-run` variants of
       every command you intend to run later. Dry-run must not
       change anything; verify with `git`/file timestamps if unsure.
 
 ## Stage 2 - backup + journal behaviour
 
-- [ ] `sudo php-manager backup`, then `php-manager backups`;
+- [ ] `sudo $M backup`, then `$M backups`;
       note backup id + total size. Check disk again.
-- [ ] Confirm no unfinished journal: `sudo php-manager recover`
+- [ ] Confirm no unfinished journal: `sudo $M recover`
       should say there is nothing to recover.
 - [ ] If a journal ever wedges: fix the cause and re-run
       `recover`; only as a last resort use
@@ -97,4 +105,12 @@ careful, reversible first test, not a production endorsement.
   failure, journal/recovery failure, disk or RAM pressure,
   consumer you cannot explain, health FAIL you cannot explain.
 - After any interruption (SIGKILL, SSH loss, reboot) run
-  `sudo php-manager recover` before any other mutation.
+  `sudo $M recover` before any other mutation.
+
+- [ ] Back up `/var/lib/php-manager/.manifest-key` together with
+      the external server snapshot: without it (or after a
+      machine-id change) existing backups/journal cannot be
+      verified or restored.
+- [ ] Do NOT use `--root` (sandbox) with `install`/`extensions
+      pecl` on a live machine: the tool refuses, because a
+      sandbox build would run unisolated with caller privileges.

@@ -72,13 +72,14 @@ $M switch-worker /etc/cron.d/app 8.6.1
 $M extensions list 8.6.1
 $M extensions check 8.6.1 --from-version 8.3.6
 $M extensions enable 8.6.1 redis        # shared .so already present
-$M extensions disable 8.6.1 redis
-$M extensions pecl 8.6.1 redis --sha256 <pin>  # verified PECL build+enable
+$M extensions disable 8.6.1 redis --confirm DISABLE-EXT-redis
+$M extensions pecl 8.6.1 redis:6.1.0 --sha256 <pin>  # exact name:version + pinned SHA-256
 $M tune 8.6.1                           # security/performance profile
 $M backup && $M backups
 $M rollback <backup-id> --confirm ROLLBACK-<backup-id>
 $M recover                   # finish recovering an interrupted rollback
 # wedged journal escape (backups kept): recover --abandon --confirm ABANDON-<tx12>
+# corrupt journal: recover --abandon --confirm ABANDON-CORRUPT-JOURNAL
 $M retire 8.3.6 --policy keep
 $M retire 8.3.6 --policy disable --confirm DISABLE-8.3.6  # FPM off, CLI stays
 $M retire 8.3.6 --policy remove --confirm REMOVE-8.3.6 --allow-apt-remove
@@ -119,7 +120,7 @@ Version numbers above are examples only; use `discover` for current ones.
 `tune` writes `conf.d/90-php-manager.ini`: `expose_php=Off`,
 `display_errors=Off`, `allow_url_include=Off`, `cgi.fix_pathinfo=0`,
 strict/httponly session cookies, OPcache on with memory sized from RAM,
-realpath cache. Pools use `clear_env=yes`,
+realpath cache. New pools use `clear_env=yes`; migrated pools keep the source value,
 `security.limit_extensions=.php`, socket mode `0660`, `pm=ondemand`
 with `pm.max_children` estimated from RAM (override with
 `--max-children`). This is a conservative starting profile, not a
@@ -221,3 +222,44 @@ with `--confirm PRUNE`.
   old root, no_new_privs, privilege drop) is checked before the
   build command runs. PECL/php.net redirects outside the
   allowlist are refused before the next HTTP request is made.
+
+
+## Operator notes (live-server round)
+
+- Global flags (`--dry-run`, `--lang`, `--root`) must come
+  BEFORE the subcommand: `php-manager --dry-run switch-site ...`,
+  not after it. Requires Python >= 3.8 (verified 3.12 on
+  Ubuntu 24.04); run via `python3 ...` (clone may lose the
+  exec bit) or `chmod +x` first.
+- Sandbox `--root` refuses `install` and `extensions pecl`:
+  a sandbox build would download and compile with the
+  caller's privileges without namespace/cgroup isolation.
+  Sandbox is for config fixtures and `--dry-run` previews.
+- Managed CLI and FPM share one `php.ini`/`conf.d`, so CLI
+  inherits FPM limits (`memory_limit=128M` from
+  php.ini-production unless tuned) unlike Ubuntu's CLI
+  `memory_limit=-1`. Check before `switch-cli` on hosts
+  running Composer/artisan/migrations. Cutover prints an
+  ini-diff warning (memory/upload/timezone/session handler)
+  for values NOT migrated from the old PHP.
+- Sessions and upload temp live per pool under
+  `/var/lib/php-manager/sessions/<version>-<pool>` and
+  `.../tmp/...` (outside the unit `PrivateTmp`, so sessions
+  survive FPM restart and CLI/workers can see temp files).
+  The unit also sets `NoNewPrivileges=true`: apps calling
+  sudo/setuid helpers from FPM will fail by design.
+- Not built in: PECL extensions (imagick, redis, apcu,
+  memcached, mongodb, yaml, igbinary, msgpack, xdebug,
+  swoole, grpc, rdkafka...) and bundled enchant/dba/snmp/
+  odbc. Parity blocks cutover when the old PHP has them;
+  install PECL (exact `name:version` + SHA-256 pin) first.
+  No `php-cgi`, `pear`, `pecl` command or mod_php.
+- Backups accumulate (several per mutating command) and are
+  never auto-pruned; the tool warns when they exceed half
+  the free disk. `backups` also lists incomplete/foreign
+  entries. Keep `/var/lib/php-manager/.manifest-key` with
+  your external server backup.
+- Extra flags: `discover/plan --offline` (cache only, cache
+  older than 7 days loses `supported`, older than 30 days is
+  refused), `switch-site --pool <name>`, `retire --mask`,
+  `prune-backups --keep N`, `install --expected-sha256 <pin>`.

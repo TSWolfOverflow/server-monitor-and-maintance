@@ -653,3 +653,46 @@ integration PASS. NOT_RUN: real-host integration, 2/4 GiB
 cgroup build, reboot, production (still BLOCKED, see runbook).
 Staged first-test plan: docs/live-server-test-checklist.md.
 Production GO is still NOT claimed.
+
+## Live-server re-audit round 3 (2026-12-22, later)
+
+New angles: operator truthfulness, managed runtime for real
+apps, long-term state lifecycle, sandbox-vs-real divergence +
+supply chain. Confirmed defects fixed with regressions:
+
+- Sandbox --root install/PECL refused (was real network +
+  unisolated build with caller privileges); extension_dir
+  must stay inside the managed prefix; network opener ignores
+  proxy/SSL_CERT env (pinned system CA); privileged PATH and
+  tool lookup use system dirs only; discovery cache TTL
+  (7d loses supported, 30d refused, future timestamp
+  untrusted); verify-url curl hardened; dry-run classifier
+  fail-closed with narrow read-only allowlist.
+- Runtime: per-pool session/upload-temp dirs outside
+  PrivateTmp (sessions survive FPM restart), logrotate +
+  0640 log files, ini-diff warning at cutover (extension
+  parity is not config parity), GD AVIF + LDAP SASL flags,
+  wider zend-extension list + PECL system-dep hints, install
+  verifies built extensions, create-site chowns docroot to
+  the pool user. Independent review caught pwd/grp missing
+  imports (real-host NameError hidden by sandbox), unknown-
+  pool crash, ping/status exposure (removed), extension_dir
+  None crash, prune half-delete on non-directory entry.
+- State: incomplete/foreign backups visible, counted and
+  (when backup-shaped) prunable; prune validates all
+  candidates before deleting; corrupt manifest key gives a
+  clean error; state-dir mode drift repaired; lock holder
+  info; logging never fails a finished operation; backup
+  usage warning after mutation; read-only commands warn on
+  a live journal.
+- Operator: checklist defines $M (no php-manager in PATH
+  after clone), guide examples fixed (DISABLE-EXT token,
+  PECL name:version), global-flag order, menu/lang invalid
+  input no longer silent, plan --offline, JSON error object,
+  stale README/guide claims corrected, CLI/FPM shared-ini
+  and PrivateTmp/NoNewPrivileges limits documented.
+
+Evidence: unit 166 PASS (1 skipped under root), sandbox
+integration PASS. NOT_RUN: real-host integration, 2/4 GiB
+cgroup build, reboot, production. Production GO still NOT
+claimed.

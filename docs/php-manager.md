@@ -212,4 +212,11 @@ with `--confirm PRUNE`.
   `--sha256` pin. All PHP/PECL build steps run network- and
   filesystem-isolated (namespaces, allowlist rootfs, build uid,
   no_new_privs): no localhost/external network, no home, sites,
-  nginx config or backups visible.
+  nginx config or backups visible. The rootfs mountpoint is a
+  private root-owned 0700 directory created atomically under
+  /run; isolation setup never chmods pre-existing host
+  directories, bind mounts are verified read-only recursively
+  (including submounts), and every setup step (umount of the
+  old root, no_new_privs, privilege drop) is checked before the
+  build command runs. PECL/php.net redirects outside the
+  allowlist are refused before the next HTTP request is made.

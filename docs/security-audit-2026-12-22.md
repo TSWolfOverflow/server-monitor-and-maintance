@@ -466,3 +466,69 @@ thu, còn lại giữ BLOCKED + bàn giao bộ lệnh cho Codex
   maintainer-script failure thật, đầy đĩa/inode thật, mất SSH
   thật, production/managed hosting thật.
 - Chưa đủ bằng chứng để tuyên bố production-ready.
+
+## SEC-030..034 (kiểm toán HEAD e6021e5b, 2026-12-22)
+
+- SEC-030 (production blocker, ĐÃ XẢY RA trên host này): hàm
+  `dirs()` trong ISOLATION_BOOTSTRAP chmod 0755 mọi thư mục cha
+  kể cả đã tồn tại; rootfs nằm dưới /tmp nên /tmp host bị đổi
+  1777 -> 0755 thật (phát hiện khi bắt đầu vòng này, đã khôi
+  phục 1777 ngay). Mount namespace không cô lập inode
+  permissions. Sửa: bootstrap không bao giờ tạo/chmod rootfs
+  hay thư mục cha; `dirs()` chỉ tạo bên trong rootfs (tmpfs),
+  chỉ chmod thư mục do chính nó tạo, thư mục đã tồn tại được
+  kiểm tra (dir, không symlink) và giữ nguyên.
+- SEC-031: rootfs do manager tạo nguyên tử bằng mkdtemp dưới
+  /run (root-owned, 0700, O_EXCL), bootstrap xác minh lstat
+  (dir, uid 0, đúng 0700) trước khi mount; spec path phải
+  tuyệt đối, không `..`; placeholder file tạo O_EXCL|O_NOFOLLOW;
+  symlink bin/lib/ptmx tạo mới hoàn toàn, tồn tại sẵn là fail;
+  cleanup chỉ rmdir đúng thư mục riêng rỗng của mình, symlink/
+  thư mục lạ được giữ nguyên và cảnh báo.
+- SEC-032: PECL trước đây dùng urlopen mặc định, redirect ra
+  ngoài allowlist bị follow rồi mới kiểm tra geturl (request
+  tới đích lạ/nội bộ đã xảy ra). Nay metadata + tarball dùng
+  opener với `_AllowlistRedirect` chặn trong redirect_request,
+  trước HTTP request tiếp theo; chỉ `https://pecl.php.net/`.
+  php.net discovery/download dùng cùng cơ chế.
+- SEC-033: kiểm tra kết quả umount2 /.old (kèm xác minh old
+  root biến mất), prctl NO_NEW_PRIVS (kèm PR_GET_NO_NEW_PRIVS
+  == 1), uid/gid/groups sau drop; mount/setuid/setgid/chdir
+  vốn đã raise. Thất bại bất kỳ bước nào đều không exec lệnh
+  build.
+- SEC-034: bind RO đệ quy thật: MS_BIND|MS_REC sao chép
+  submount nhưng remount chỉ áp cho mount trên cùng. Nay
+  remount từng submount dưới đích rồi xác minh qua
+  /proc/self/mountinfo mọi mount đều `ro`, thiếu/sai là fail.
+  Device node /dev/null... giữ writable (bind đơn lẻ, không
+  phải cây filesystem) để `>/dev/null` hoạt động. Kiểm chứng
+  thật với submount tmpfs lồng trong ro source: mountinfo cả
+  hai đều `ro,nosuid,nodev`, ghi bị từ chối.
+- Rà chmod/chown/mkdir/unlink/rmtree/mount toàn source: các
+  chmod thư mục quản lý (state/backup/apt cache/pool dir/run
+  dir/work parent) chuyển sang fd O_NOFOLLOW
+  (`chmod_dir_no_follow`), pool/apt dir từ chối symlink rõ
+  ràng; còn lại thuộc lớp an toàn đã kiểm: chmod chỉ trên
+  file/thư mục vừa tạo O_EXCL/mkdtemp/tx-derived, docroot chỉ
+  chmod khi tự tạo, secure_copy chmod target vừa mkdir/O_EXCL
+  trong cây đích, chown fd-relative/no-follow, rmtree chỉ trên
+  path allowlist/tx-derived và symlink bị unlink không follow.
+
+### Bằng chứng vòng này
+
+- Unit: 114/114 PASS (109 cũ + 5 SEC-030..034: bootstrap không
+  chmod existing, prctl/umount/RO checks, rootfs create/remove
+  + symlink không bị adopt/xoá, chmod-no-follow từ chối
+  symlink giữ nguyên mode đích, PECL redirect evil/http/
+  subdomain giả/127.0.0.1 bị chặn trước request).
+- Sandbox integration: PASS.
+- `tests/integration-isolation-invariance.sh` trên host cô lập:
+  PASS cả 6 phase — success, failure, abort (SIGTERM qua
+  supervisor), recovery-cleanup (SIGKILL wrapper + cleanup
+  rootfs), symlink-rootfs bị từ chối, recover không journal —
+  mode/uid/gid của /, /tmp (1777), /var/tmp, /run, /usr, /etc,
+  /opt, /var, /var/www, work parent và work dir bất biến trước/
+  sau từng phase; không tồn dư rootfs.
+- NOT_RUN: build PHP/PECL thật trọn vẹn sau thay đổi bootstrap
+  trên VM cgroup-enforced (vẫn BLOCKED như vòng nghiệm thu),
+  arm64, production. Chưa tuyên bố production-ready.

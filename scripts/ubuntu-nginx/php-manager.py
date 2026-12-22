@@ -186,17 +186,36 @@ def parse_index(data, branch):
     return out
 
 
-class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+class _AllowlistRedirect(urllib.request.HTTPRedirectHandler):
+    """SEC-032: refuse a redirect outside the allowlist in
+    redirect_request, i.e. before urllib issues the next HTTP
+    request. Checking geturl() after urlopen is too late: the
+    request to the foreign/internal target has already happened."""
+
+    def __init__(self, prefixes):
+        super().__init__()
+        self.prefixes = tuple(prefixes)
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not newurl.startswith("https://www.php.net/"):
-            raise ManagerError(f"Refusing redirect outside php.net: {newurl}", 5)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        if not newurl.startswith(self.prefixes):
+            raise ManagerError(
+                f"Refusing redirect outside allowlist: {newurl}", 5)
+        return super().redirect_request(
+            req, fp, code, msg, headers, newurl)
+
+
+def _https_only_redirect():
+    return _AllowlistRedirect(("https://www.php.net/",))
+
+
+# Backwards-compatible name for the php.net opener.
+_HttpsOnlyRedirect = _https_only_redirect
 
 
 def fetch_json(url, timeout=20):
     if not url.startswith("https://www.php.net/"):
         raise ManagerError(f"Refusing non-php.net URL: {url}", 5)
-    opener = urllib.request.build_opener(_HttpsOnlyRedirect)
+    opener = urllib.request.build_opener(_https_only_redirect())
     request = urllib.request.Request(url, headers={"User-Agent": "php-manager/1.0"})
     with opener.open(request, timeout=timeout) as response:
         raw = response.read(2 * 1024 * 1024 + 1)
@@ -863,7 +882,7 @@ class Backup:
             if directory.is_symlink():
                 raise ManagerError(f"Refusing symlinked backup dir: {directory}", 4)
             directory.mkdir(parents=True, exist_ok=True)
-            directory.chmod(0o700)
+            chmod_dir_no_follow(directory, 0o700)
 
     def snapshot(self, path):
         path = Path(path)
@@ -1056,6 +1075,17 @@ def _is_mutating_command(cmd):
         return "-t" not in args and "-T" not in args
     return False
 
+
+
+def chmod_dir_no_follow(path, mode):
+    """SEC-030 class: chmod a directory through an O_NOFOLLOW fd.
+    Path.chmod follows symlinks, so a swapped symlink could
+    retarget the chmod at a host directory (e.g. /tmp 1777)."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
 
 class Manager:
     def __init__(self, root="/", lang="en", dry_run=False):
@@ -1288,7 +1318,7 @@ class Manager:
                 continue
             self.require_root_for_mutation()
             directory.mkdir(parents=True, exist_ok=True)
-            directory.chmod(0o700)
+            chmod_dir_no_follow(directory, 0o700)
 
     def acquire_lock(self):
         if self.dry_run:
@@ -4202,8 +4232,10 @@ def _download_apt_artifacts(m, backup, packages):
         return []
     backup._ensure()
     apt_dir = backup.dir / "apt"
+    if apt_dir.is_symlink():
+        raise ManagerError(f"Refusing symlinked apt cache: {apt_dir}", 4)
     apt_dir.mkdir(parents=True, exist_ok=True)
-    apt_dir.chmod(0o700)
+    chmod_dir_no_follow(apt_dir, 0o700)
     pins = [f"{pkg['name']}={pkg['version']}" for pkg in packages]
     require_apt_trust(m)
     result = m.run(["apt-get"] + APT_SECURITY_OPTIONS
@@ -4765,7 +4797,7 @@ def run_limited(m, argv, cwd=None, env=None, budget=None,
 # user with no_new_privs, execs the command. No network, no
 # /home, /var/www, /etc/nginx, backups or operator data visible.
 ISOLATION_BOOTSTRAP = r"""
-import ctypes, json, os, sys
+import ctypes, json, os, stat, sys
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
 MS_BIND=4096; MS_REC=16384; MS_PRIVATE=262144; MS_REMOUNT=32
 MS_RDONLY=1; MS_NOSUID=2; MS_NODEV=4; MS_NOEXEC=8
@@ -4778,28 +4810,82 @@ def mount(src,tgt,fstype,flags,data=None):
         raise OSError(e, "mount %s -> %s: %s" % (src,tgt,os.strerror(e)))
 spec=json.loads(sys.argv[1]); cmd=sys.argv[3:]
 work=spec["work"]; newroot=spec["rootfs"]
+def check_abs(path, what):
+    # SEC-031: no traversal, no relative paths in the spec.
+    if not path.startswith("/") or ".." in path.split("/"):
+        raise OSError(22, "%s path not absolute/clean: %s" % (what,path))
+for _p,_w in ((work,"work"),(newroot,"rootfs"),(spec["cwd"],"cwd")):
+    check_abs(_p,_w)
+for _p in spec.get("ro",[]): check_abs(_p,"ro")
+# SEC-031: rootfs must be the private root-owned dir the manager
+# created atomically (mkdtemp under /run, mode 0700). Never
+# create it here, never chmod it or any parent: mount namespaces
+# do not isolate inode permissions, and chmod on a pre-existing
+# parent (e.g. /tmp) would change the host (SEC-030).
+st=os.lstat(newroot)
+if not stat.S_ISDIR(st.st_mode) or st.st_uid!=0 or (st.st_mode&0o777)!=0o700:
+    raise OSError(13, "rootfs is not a private root-owned 0700 dir: "
+                  +newroot)
+st=os.lstat(work)
+if not stat.S_ISDIR(st.st_mode):
+    raise OSError(20, "work is not a directory: "+work)
 def dirs(path):
-    cur=""
-    for part in [p for p in path.split("/") if p]:
+    # Create dirs strictly inside newroot (tmpfs by the time this
+    # runs). chmod ONLY directories created here; an existing
+    # entry is verified (dir, not symlink) and left untouched.
+    if path!=newroot and not path.startswith(newroot+"/"):
+        raise OSError(22, "dirs outside rootfs: "+path)
+    cur=newroot
+    for part in [q for q in path[len(newroot):].split("/") if q]:
         cur+="/"+part
-        try: os.mkdir(cur,0o755)
-        except FileExistsError: pass
-        os.chmod(cur,0o755)
+        try:
+            os.mkdir(cur,0o755)
+        except FileExistsError:
+            st=os.lstat(cur)
+            if not stat.S_ISDIR(st.st_mode):
+                raise OSError(20, "rootfs entry not a dir: "+cur)
+        else:
+            os.chmod(cur,0o755)
+def placeholder(path):
+    fd=os.open(path, os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW, 0o644)
+    os.close(fd)
+def mountpoints_under(dst):
+    out=[]
+    for line in open("/proc/self/mountinfo"):
+        f=line.split(" ")
+        if len(f)<6: continue
+        mp=f[4]
+        for esc,ch in (("\\040"," "),("\\011","\t"),("\\012","\n"),
+                       ("\\134","\\")):
+            mp=mp.replace(esc,ch)
+        if mp==dst or mp.startswith(dst+"/"):
+            out.append((mp, f[5].split(",")))
+    return out
+def remount_ro_recursive(dst):
+    # SEC-034: MS_BIND|MS_REC copies submounts, but a remount
+    # only affects the top mount. Remount every submount RO,
+    # then verify from mountinfo that all of them are ro.
+    mounts=mountpoints_under(dst)
+    if not mounts:
+        raise OSError(22, "no mount found at "+dst)
+    for mp,_opts in mounts:
+        mount(None,mp,None,MS_BIND|MS_REMOUNT|MS_RDONLY|MS_NOSUID|MS_NODEV)
+    for mp,opts in mountpoints_under(dst):
+        if "ro" not in opts:
+            raise OSError(30, "bind mount not read-only: "+mp)
 mount(None,"/",None,MS_REC|MS_PRIVATE)
-dirs(newroot)
 mount("tmpfs",newroot,"tmpfs",MS_NOSUID|MS_NODEV,"mode=755,size=64m")
 def bind_ro(src):
     dst=newroot+src
     if os.path.isdir(src): dirs(dst)
     else:
-        dirs(os.path.dirname(dst)); open(dst,"a").close()
+        dirs(os.path.dirname(dst)); placeholder(dst)
     mount(src,dst,None,MS_BIND|MS_REC)
-    mount(None,dst,None,MS_BIND|MS_REMOUNT|MS_RDONLY|MS_NOSUID|MS_NODEV)
+    remount_ro_recursive(dst)
 bind_ro("/usr")
 for link,target in (("bin","usr/bin"),("lib","usr/lib"),
                     ("lib64","usr/lib64"),("sbin","usr/sbin")):
-    try: os.symlink(target,newroot+"/"+link)
-    except FileExistsError: pass
+    os.symlink(target,newroot+"/"+link)
 for f in ("/etc/ld.so.cache","/etc/passwd","/etc/group",
           "/etc/nsswitch.conf","/etc/os-release","/etc/localtime"):
     if os.path.exists(f): bind_ro(f)
@@ -4808,13 +4894,15 @@ dirs(newroot+"/dev")
 mount("tmpfs",newroot+"/dev","tmpfs",MS_NOSUID|MS_NOEXEC,
       "mode=755,size=16m")
 for d in ("null","zero","full","random","urandom","tty"):
-    p=newroot+"/dev/"+d; open(p,"a").close()
+    p=newroot+"/dev/"+d; placeholder(p)
+    # Device nodes stay writable (>/dev/null must work); they
+    # are single-device binds, not filesystem trees (SEC-034
+    # recursive RO applies to bind_ro trees above).
     mount("/dev/"+d,p,None,MS_BIND)
 dirs(newroot+"/dev/pts")
 mount("devpts",newroot+"/dev/pts","devpts",MS_NOSUID|MS_NOEXEC,
       "newinstance,ptmxmode=0666,mode=620")
-try: os.symlink("pts/ptmx",newroot+"/dev/ptmx")
-except FileExistsError: pass
+os.symlink("pts/ptmx",newroot+"/dev/ptmx")
 dirs(newroot+"/dev/shm")
 mount("tmpfs",newroot+"/dev/shm","tmpfs",
       MS_NOSUID|MS_NODEV|MS_NOEXEC,"mode=1777,size=64m")
@@ -4828,6 +4916,8 @@ for ro in spec.get("ro",[]):
     if os.path.exists(ro): bind_ro(ro)
 dirs(newroot+work)
 mount(work,newroot+work,None,MS_BIND|MS_REC)
+if not mountpoints_under(newroot+work):
+    raise OSError(22, "work bind mount missing")
 dirs(newroot+"/.old")
 import platform
 PIVOT_ROOT_NR={"x86_64":155,"i386":217,"i686":217,"aarch64":41,
@@ -4841,10 +4931,22 @@ if libc.syscall(nr,newroot.encode(),(newroot+"/.old").encode())!=0:
     e=ctypes.get_errno()
     raise OSError(e,"pivot_root: "+os.strerror(e))
 os.chdir("/")
-libc.umount2(b"/.old",2)
+# SEC-033: every isolation step is checked; failure is fatal,
+# the build command is never exec'd half-isolated.
+if libc.umount2(b"/.old",2)!=0:
+    e=ctypes.get_errno()
+    raise OSError(e,"umount2 /.old: "+os.strerror(e))
 os.rmdir("/.old")
+if os.path.exists("/.old"):
+    raise OSError(5, "old root still present after umount")
 os.setgroups([]); os.setgid(spec["gid"]); os.setuid(spec["uid"])
-libc.prctl(38,1,0,0,0)
+if os.getuid()!=spec["uid"] or os.getgid()!=spec["gid"] or os.getgroups():
+    raise OSError(1, "privilege drop did not take effect")
+if libc.prctl(38,1,0,0,0)!=0:
+    e=ctypes.get_errno()
+    raise OSError(e,"prctl NO_NEW_PRIVS: "+os.strerror(e))
+if libc.prctl(39,0,0,0,0)!=1:
+    raise OSError(1, "no_new_privs not in effect")
 os.chdir(spec["cwd"])
 os.execvpe(cmd[0],cmd,os.environ)
 """
@@ -4900,7 +5002,41 @@ PIVOT_ROOT_ARCHES = ("x86_64", "i386", "i686", "aarch64",
                      "ppc64le", "ppc64", "s390x", "loongarch64")
 
 
-def isolated_argv(m, argv, cwd, work_dir, ro_paths=()):
+def create_rootfs_dir(base="/run"):
+    """SEC-031: atomically create the private root-owned rootfs
+    mountpoint. mkdtemp is O_EXCL with mode 0700 under root-owned
+    /run; a pre-planted symlink/name can never be adopted."""
+    rootfs = tempfile.mkdtemp(prefix="php-manager-rootfs-", dir=base)
+    info = os.lstat(rootfs)
+    if info.st_uid != os.geteuid() or (info.st_mode & 0o777) != 0o700:
+        os.rmdir(rootfs)
+        raise ManagerError(
+            f"Refusing unsafe rootfs dir: {rootfs}", 4)
+    return rootfs
+
+
+def remove_rootfs_dir(rootfs):
+    """Remove only the empty private dir we created; a symlink
+    or non-empty/foreign dir is left alone and reported."""
+    try:
+        info = os.lstat(rootfs)
+    except OSError:
+        return
+    import stat as _stat
+    if not _stat.S_ISDIR(info.st_mode) \
+            or info.st_uid != os.geteuid() \
+            or (info.st_mode & 0o777) != 0o700:
+        print(f"Warning: leaving unexpected rootfs path {rootfs}",
+              file=sys.stderr)
+        return
+    try:
+        os.rmdir(rootfs)
+    except OSError as exc:
+        print(f"Warning: rootfs cleanup failed {rootfs}: {exc}",
+              file=sys.stderr)
+
+
+def isolated_argv(m, argv, cwd, work_dir, ro_paths=(), rootfs=None):
     """SEC-029: wrap a build command in namespace isolation.
     Fail closed: no unshare, no build."""
     import platform
@@ -4918,7 +5054,11 @@ def isolated_argv(m, argv, cwd, work_dir, ro_paths=()):
     import pwd
     user, _drop = build_user()
     entry = pwd.getpwnam(user)
-    rootfs = f"/tmp/.php-manager-rootfs-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    # Real builds pass the atomically created private dir;
+    # argv-construction callers (tests) get a non-created name
+    # under /run, which the bootstrap refuses if not prepared.
+    if rootfs is None:
+        rootfs = f"/run/php-manager-rootfs-{uuid.uuid4().hex}"
     spec = {"work": str(work_dir), "cwd": str(cwd),
             "uid": entry.pw_uid, "gid": entry.pw_gid,
             "ro": [str(p) for p in ro_paths], "rootfs": rootfs}
@@ -4969,7 +5109,9 @@ def run_as_build_user(m, cmd, cwd, env, budget=None, work_dir=None,
             "Refusing unisolated build (SEC-029): build isolation "
             "needs root to create namespaces, then drops to the "
             "build user.", 3)
-    wrapped, rootfs = isolated_argv(m, argv, cwd, work, ro_paths)
+    rootfs = create_rootfs_dir()
+    wrapped, rootfs = isolated_argv(m, argv, cwd, work, ro_paths,
+                                    rootfs=rootfs)
     wrapped = [sys.executable, "-c", BUILD_SUPERVISOR,
                str(os.getpid()), _proc_starttime(os.getpid()),
                "--"] + wrapped
@@ -4980,7 +5122,7 @@ def run_as_build_user(m, cmd, cwd, env, budget=None, work_dir=None,
                            quota_inodes=quota_inodes, label=label,
                            capture=capture)
     finally:
-        Path(rootfs).rmdir() if Path(rootfs).is_dir() else None
+        remove_rootfs_dir(rootfs)
 
 
 def scan_stage(stage, prefix):
@@ -5491,9 +5633,11 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
     fpm_budget_gate(m, add_children=add_children,
                     add_masters=add_masters,
                     what=f"FPM setup for PHP {version}")
+    if pool_dir.is_symlink():
+        raise ManagerError(f"Refusing symlinked pool dir: {pool_dir}", 4)
     pool_dir.mkdir(parents=True, exist_ok=True)
     if not m.sandbox:
-        pool_dir.chmod(0o755)  # SEC-019 trusted tree
+        chmod_dir_no_follow(pool_dir, 0o755)  # SEC-019 trusted tree
     marker_path = prefix / ".php-manager.json"
     try:
         meta = json.loads(marker_path.read_text(encoding="utf-8"))
@@ -5564,7 +5708,7 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
     if run_dir.is_symlink():
         raise ManagerError(f"Refusing symlinked FPM run dir: {run_dir}", 4)
     run_dir.mkdir(parents=True, exist_ok=True)
-    run_dir.chmod(0o755)
+    chmod_dir_no_follow(run_dir, 0o755)
     fpm_binary = prefix / "sbin" / "php-fpm"
     if fpm_binary.exists() and not m.sandbox:
         m.run([str(fpm_binary), "-tt", "--fpm-config",
@@ -5822,7 +5966,7 @@ def choose_work_parent(manager, needed, label):
                 # A fresh mkdir under a restrictive umask lands
                 # group-writable (0750); normalize before verifying
                 # instead of refusing our own directory.
-                candidate.chmod(0o711)
+                chmod_dir_no_follow(candidate, 0o711)
                 if candidate.lstat().st_mode & 0o022:
                     raise ManagerError(
                         f"Work parent not root-owned/safe: {candidate}",
@@ -5941,7 +6085,7 @@ def install_php(m, release, jobs=None, run_tests=False, install_deps=False,
         print(m.t("info_downloading", version=version))
         tarball = work / f"php-{version}.tar.xz"
         url = DOWNLOAD_URL.format(version=version)
-        opener = urllib.request.build_opener(_HttpsOnlyRedirect)
+        opener = urllib.request.build_opener(_https_only_redirect())
         request = urllib.request.Request(
             url, headers={"User-Agent": "php-manager/1.0"})
         with opener.open(request, timeout=120) as response:
@@ -6793,7 +6937,9 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256):
         meta_request = urllib.request.Request(
             f"https://pecl.php.net/rest/r/{name.lower()}/{pin}.xml",
             headers={"User-Agent": "php-manager/1.0"})
-        with urllib.request.urlopen(meta_request, timeout=30) as response:
+        pecl_opener = urllib.request.build_opener(
+            _AllowlistRedirect(("https://pecl.php.net/",)))
+        with pecl_opener.open(meta_request, timeout=30) as response:
             if not response.geturl().startswith("https://pecl.php.net/"):
                 raise ManagerError("Refusing PECL metadata redirect "
                                    "outside pecl.php.net", 5)
@@ -6815,7 +6961,7 @@ def build_pecl_tarball(m, version, name, pin, expected_sha256):
         tarball = work / f"{name}-{pin}.tgz"
         request = urllib.request.Request(
             url, headers={"User-Agent": "php-manager/1.0"})
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with pecl_opener.open(request, timeout=60) as response:
             if not response.geturl().startswith("https://pecl.php.net/"):
                 raise ManagerError("Refusing PECL redirect outside "
                                    "pecl.php.net", 5)

@@ -349,3 +349,61 @@ class NewPoolSizingTest(unittest.TestCase):
                 add_masters=1, what="test",
                 resources={"effective_total": 2048 * pm.MIB,
                            "effective_available": 2048 * pm.MIB})
+
+
+class Sec030To034Test(unittest.TestCase):
+    def test_bootstrap_never_chmods_existing(self):
+        boot = pm.ISOLATION_BOOTSTRAP
+        # chmod only in the created-branch of dirs()
+        self.assertIn("except FileExistsError:", boot)
+        self.assertNotIn('dirs(newroot)\n', boot)
+        self.assertNotIn("/tmp/.php-manager-rootfs", boot)
+        self.assertIn("private root-owned 0700", boot)
+
+    def test_bootstrap_checks_prctl_umount(self):
+        boot = pm.ISOLATION_BOOTSTRAP
+        self.assertIn("umount2 /.old", boot)
+        self.assertIn("prctl NO_NEW_PRIVS", boot)
+        self.assertIn("no_new_privs not in effect", boot)
+        self.assertIn("remount_ro_recursive", boot)
+        self.assertIn("bind mount not read-only", boot)
+
+    def test_rootfs_create_remove(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rootfs = pm.create_rootfs_dir(base=tmp)
+            info = os.lstat(rootfs)
+            self.assertEqual(info.st_mode & 0o777, 0o700)
+            pm.remove_rootfs_dir(rootfs)
+            self.assertFalse(os.path.exists(rootfs))
+            # symlink is never removed/adopted
+            target = Path(tmp) / "target"; target.mkdir()
+            link = Path(tmp) / "link"; link.symlink_to(target)
+            pm.remove_rootfs_dir(str(link))
+            self.assertTrue(target.is_dir())
+
+    def test_chmod_dir_no_follow_refuses_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"; target.mkdir()
+            target.chmod(0o751)
+            link = Path(tmp) / "link"; link.symlink_to(target)
+            with self.assertRaises(OSError):
+                pm.chmod_dir_no_follow(link, 0o700)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o751)
+            pm.chmod_dir_no_follow(target, 0o700)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+
+    def test_pecl_redirect_blocked_before_request(self):
+        handler = pm._AllowlistRedirect(("https://pecl.php.net/",))
+        req = pm.urllib.request.Request(
+            "https://pecl.php.net/get/apcu-5.2.0.tgz")
+        for evil in ("https://evil.example.com/x.tgz",
+                     "http://pecl.php.net/x.tgz",
+                     "https://pecl.php.net.evil.example.com/x",
+                     "http://127.0.0.1:2375/version"):
+            with self.assertRaises(pm.ManagerError):
+                handler.redirect_request(
+                    req, None, 302, "Found", {}, evil)
+        ok = handler.redirect_request(
+            req, None, 302, "Found", {},
+            "https://pecl.php.net/get/apcu-5.2.0.tgz")
+        self.assertIsNotNone(ok)

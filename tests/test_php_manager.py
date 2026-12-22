@@ -67,7 +67,9 @@ class Fixture:
         enabled = root / "etc/nginx/sites-enabled"
         avail.mkdir(parents=True)
         enabled.mkdir(parents=True)
-        (root / "etc/nginx/nginx.conf").write_text("events {}\n")
+        (root / "etc/nginx/nginx.conf").write_text(
+            "events {}\nhttp { include /etc/nginx/conf.d/*.conf; "
+            "include /etc/nginx/sites-enabled/*; }\n")
         site = avail / "example.test"
         site.write_text(
             "server {\n listen 80;\n server_name example.test;\n"

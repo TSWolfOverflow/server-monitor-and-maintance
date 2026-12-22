@@ -308,7 +308,7 @@ reboot_verify() {
 }
 
 case "$PHASE" in
-    probe) probe ;;
+    probe) require_disposable; probe ;;
     build) build ;;
     load) load ;;
     shortage) shortage ;;

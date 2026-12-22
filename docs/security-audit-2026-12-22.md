@@ -532,3 +532,72 @@ thu, còn lại giữ BLOCKED + bàn giao bộ lệnh cho Codex
 - NOT_RUN: build PHP/PECL thật trọn vẹn sau thay đổi bootstrap
   trên VM cgroup-enforced (vẫn BLOCKED như vòng nghiệm thu),
   arm64, production. Chưa tuyên bố production-ready.
+
+## Production gate items 1-10 (2026-12-22, baseline 4c6edb9b)
+
+Independent audit reproduced defects in all ten areas; fixes:
+
+1. Consumer detection: Nginx config is now walked from
+   nginx.conf following include (nested/glob/relative/snippet),
+   upstream blocks resolve across files, `set $var` resolves,
+   unresolvable fastcgi_pass/include is an `unknown:` consumer
+   that blocks disable/remove. systemd drop-ins, supervisor
+   [include] + .ini, cron.hourly/daily/weekly/monthly,
+   anacrontab, bare `phpX.Y`/`php-fpmX.Y`/socket refs are seen.
+   Previously a snippet consumer let retire disable PHP 8.3
+   while a site still pointed at its socket (reproduced).
+2. Rollback isolation: pre-state snapshot is scoped per
+   operation; unchanged trees are not swapped and their
+   services are not restarted; nginx is reloaded, never
+   hard-restarted, by rollback; supervisor update/restart only
+   when its config changed; runtime verification is verify-only
+   (nginx -t, no reload).
+3. Rollback CLI: exact verified alternatives restore no longer
+   applies the upgrade extension-parity gate.
+4. Journal: interactive menu mutations are journaled like CLI;
+   managed retire-remove and already-installed setup-fpm are
+   journaled; pre-state covers managed /opt/php-*/etc, crontab,
+   spool crontabs, worker service + supervisor program state;
+   nested restore cannot overwrite/clear the outer journal;
+   committed mutation/install journal recovery cleans up only
+   (no wedge verifying against pre-state); recovery failure is
+   reported, not swallowed.
+5. Cgroup: headroom = min over the chain of (limit_i -
+   current_i), memory.high included, finite limit with unknown
+   usage fails closed. Fixture previously overstated available
+   RAM by 800 MiB.
+6. FPM budget: all pools per file, include= followed,
+   php_admin_value precedence, indented/quoted values, OPcache
+   from php.ini then conf.d last-wins plus interned strings,
+   indented memory_limit; unparseable = unknown/fail-closed.
+   Fixture previously counted 1,072 MiB of >12 GiB committed.
+7. APT: Deb822 parsed per stanza (Signed-By/Trusted/
+   Allow-Insecure case-insensitive, Enabled:no per stanza),
+   weakening options (check-valid-until/allow-weak/...),
+   default trusted keyrings audited, apt.conf Dir::Etc::/
+   Verify-Peer/CaInfo/Check-Valid-Until/DPkg::Options flagged;
+   security options also pin downgrade + check-valid-until.
+   The tool never disables APT signature verification.
+8. Resource: APT runs nice/ionice idle + Dl-Limit with space
+   pre-check; downloads have total deadline + rate limit;
+   PECL md5 chunked; captured subprocess output streams to
+   temp files (tail only in RAM); the manager lowers its own
+   CPU/IO priority for backup/checksum/copy/restore phases.
+9. Cutover: extension parity uses FPM ini/scan dir, not CLI;
+   switch replaces only the identified source sockets in the
+   exact server_name block, refuses upstream/variable targets,
+   then proves the target FPM answers a FastCGI probe on its
+   socket and rescans the include chain for old/unknown
+   fastcgi_pass, rolling back otherwise.
+10. Test safety: acceptance `probe` (memory hog + spawn) now
+    requires the disposable-host guard like every other phase.
+
+Evidence: unit 135/135 PASS (114 prior + 21 production-gate/
+review regressions; independent diff review found and fixed
+nested-restore crash, snippet-location blind spot, nice/ionice
+dry-run bypass, restart-all rollback, scope gaps), sandbox integration PASS, acceptance probe
+refuses without guard (exit 2). NOT_RUN this round: real-host
+integration suites and 2/4 GiB cgroup-enforced build (host RAM
+occupied by other work, services inactive; still BLOCKED for
+Codex per acceptance runbook), reboot, production. Production
+GO is NOT claimed until the disposable-VM acceptance passes.

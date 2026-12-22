@@ -12,7 +12,7 @@ mkdir -p "$ROOT/etc/nginx/sites-available" "$ROOT/etc/nginx/sites-enabled" \
   "$ROOT/opt/php-8.5.1/etc/pool.d" "$ROOT/opt/php-8.5.1/sbin" \
   "$ROOT/etc/alternatives" "$ROOT/var/www/example"
 printf 'ID=ubuntu\nVERSION_ID="24.04"\n' > "$ROOT/etc/os-release"
-printf 'events {}\n' > "$ROOT/etc/nginx/nginx.conf"
+printf 'events {}\nhttp { include /etc/nginx/conf.d/*.conf; include /etc/nginx/sites-enabled/*; }\n' > "$ROOT/etc/nginx/nginx.conf"
 cat > "$ROOT/etc/nginx/sites-available/example.test" <<'EOF'
 server {
  listen 80;

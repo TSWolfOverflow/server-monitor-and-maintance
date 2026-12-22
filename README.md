@@ -25,3 +25,15 @@ Chọn bản stable 8.5 mới nhất và SHA-256 tại https://www.php.net/downl
 ## An toàn
 
 Audit chỉ đọc; không tự động tắt PHP cũ, đổi socket, xóa package. Kiểm thử staging, backup và xác minh rollback trước production. Không đưa log, .env, khóa hoặc cấu hình máy chủ thật lên repo công khai. Các nền tảng dự kiến chưa phải tính năng đã triển khai.
+
+## PHP Lifecycle Manager preview
+
+```bash
+python3 scripts/ubuntu-nginx/php-manager.py --lang vi
+```
+
+- [Preview guide](docs/php-manager-preview.md)
+- [V1 specification](docs/php-lifecycle-manager.md)
+- [Agent handoff and acceptance](docs/agent-handoff.md)
+
+The preview uses per-version configuration under /opt/php-VERSION/etc. The older PHP 8.5 guide uses a different layout; do not apply it blindly. Runtime tests and automatic migration remain incomplete.

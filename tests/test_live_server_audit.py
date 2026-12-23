@@ -657,3 +657,66 @@ class ExternalReview8Test(unittest.TestCase):
         pm.restore_backup(fx.m, backup_id)
         self.assertEqual(oct(target.stat().st_mode & 0o777),
                          "0o644")
+
+
+class Round6Test(unittest.TestCase):
+    def test_pool_header_comment_and_case(self):
+        fx = Fixture(self)
+        pool = fx.root / "etc/php/8.3/fpm/pool.d/www.conf"
+        pool.write_text("[www] ; comment\nUSER = www-data\n"
+                        "Listen = /run/php/custom.sock\n"
+                        "PM.MAX_CHILDREN = 7\n")
+        pools = fx.m.parse_pools()
+        self.assertEqual(pools[0]["listen"], "/run/php/custom.sock")
+        self.assertEqual(pools[0]["max_children"], 7)
+
+    def test_pool_dollar_pool_and_env_unknown(self):
+        fx = Fixture(self)
+        pool = fx.root / "etc/php/8.3/fpm/pool.d/www.conf"
+        pool.write_text("[www]\nuser = www-data\n"
+                        "listen = /run/php/$pool.sock\n"
+                        "pm.max_children = 5\n")
+        self.assertEqual(fx.m.parse_pools()[0]["listen"],
+                         "/run/php/www.sock")
+
+    def test_commented_fastcgi_not_consumer(self):
+        fx = Fixture(self)
+        site = fx.root / "etc/nginx/sites-available/c.test"
+        site.write_text(
+            "server { server_name c.test; root /var/www/x;\n"
+            " location ~ \\.php$ { # fastcgi_pass "
+            "unix:/run/php/php7.4-fpm.sock;\n"
+            " fastcgi_pass unix:/run/php/php8.3-fpm.sock; } }\n")
+        (fx.root / "etc/nginx/sites-enabled/c.test").symlink_to(site)
+        self.assertFalse(any("c.test" in c for c in
+                             fx.m.consumers_of("7.4.33")))
+
+    def test_setgid_dir_backup_rollback(self):
+        fx = Fixture(self)
+        uploads = fx.root / "etc/nginx/uploads"
+        uploads.mkdir()
+        (uploads / "a.txt").write_text("x")
+        uploads.chmod(0o2775)
+        backup = pm.Backup(fx.m, "manual")
+        backup.snapshot(uploads)
+        backup_id = backup.save()
+        uploads.chmod(0o755)
+        pm.restore_backup(fx.m, backup_id)
+        self.assertEqual(oct(uploads.stat().st_mode & 0o7777),
+                         "0o2775")
+
+    def test_runtime_parent_symlink_refused(self):
+        fx = Fixture(self)
+        victim = fx.root / "victim"
+        victim.mkdir()
+        (fx.root / "var/lib").mkdir(parents=True, exist_ok=True)
+        (fx.root / "var/lib/php-manager-runtime").symlink_to(victim)
+        with self.assertRaises(pm.ManagerError):
+            pm.ensure_pool_runtime_dirs(fx.m, "8.3")
+
+    def test_health_not_checked_without_systemd(self):
+        fx = Fixture(self)
+        report = pm.health(fx.m)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("not checked" in c["detail"]
+                            for c in report["checks"]))

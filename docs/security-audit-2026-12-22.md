@@ -772,3 +772,27 @@ override fails closed instead of partial-matching small.
 Rollback mode/owner-only drift now counts as changed and is
 restored. Evidence: unit 188 PASS (1 skipped under root),
 sandbox PASS. Production still NO-GO.
+
+## Re-audit round 6 (2026-12-23) - footprint/grammar/races/operator
+
+Fixed: backup validated before any journaled mutation;
+setgid/sticky dirs, security.capability and negative mtime
+backups restore; non-UTF8 names fail closed clearly; runtime
+parent symlink refused; mtime drift restored; pool header
+trailing comment + case-insensitive FPM keys + $pool expansion
++ ${} listen unknown; TCP wildcard/LAN matching; nginx inline
+comment grammar, all server_name directives, depth-1 root,
+quoted set; APT half-configured state fail-closed; health
+reports not-checked runtime instead of false OK, disabled-but-
+active warning; extensions unknown vs empty; service_state
+booleans exact; alternatives mode shown; unit Before=nginx;
+derived restart units from changed trees; restart_fpm leaves
+stopped FPM stopped; install snapshot covers logrotate/
+runtime/log/run/wants; menu retire token + no unconditional
+APT remove; create-site validates docroot before snapshot;
+switch-site journals the real site file. Known remaining:
+alternatives registry restore, include glob/chain/http-level
+attribution false-unknowns, over-broad scopes reverting
+concurrent edits, PECL ext_dir outside lib/, manual backup
+missing-path entries. Evidence: unit 194 PASS (1 skipped),
+sandbox PASS. Production still NO-GO.

@@ -753,3 +753,22 @@ deep-tree RecursionError in capture, plan/upgrade CLI-level
 test coverage thin, Python 3.8 not run for real. Evidence:
 unit 180 PASS (1 skipped under root), sandbox PASS.
 **Production still NO-GO** (disposable-VM acceptance pending).
+
+## External review 8 claims (2026-12-23) - all confirmed, fixed
+
+Session/upload dirs were inside the 0700 state dir (workers
+could not traverse; moved to /var/lib/php-manager-runtime with
+0711 parents, existing pool files migrated by setup-fpm).
+Rollback derived restart units from service entries (unchanged
+FPM restarted; service entries no longer derive units).
+Cron spool sticky mode 1730 was rejected by backup validation
+(sticky allowed on dirs only, setuid/setgid still refused).
+/var/run vs /run socket spelling normalized in consumers and
+pool lookup. Conditional/multiple nginx `set` for fastcgi_pass
+is now unknown fail-closed instead of last-set-wins. Running
+bare-php workers matched via /proc exe + php-cgi patterns.
+memory_limit extraction full-token: dynamic ${VAR}/1.5G
+override fails closed instead of partial-matching small.
+Rollback mode/owner-only drift now counts as changed and is
+restored. Evidence: unit 188 PASS (1 skipped under root),
+sandbox PASS. Production still NO-GO.

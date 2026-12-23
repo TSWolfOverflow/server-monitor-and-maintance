@@ -411,7 +411,7 @@ class Round3Test(unittest.TestCase):
         fx = Fixture(self)
         content = pm.pool_content(fx.m, "8.5.1")
         self.assertIn("session.save_path", content)
-        self.assertIn("/var/lib/php-manager/sessions/8.5.1-www",
+        self.assertIn("/var/lib/php-manager-runtime/sessions/8.5.1-www",
                       content)
         self.assertIn("catch_workers_output = yes", content)
 
@@ -561,3 +561,99 @@ class Round5Test(unittest.TestCase):
             "[" * 20000 + "]" * 20000)
         rows = pm.list_backups(fx.m)
         self.assertTrue(any(r.get("incomplete") for r in rows))
+
+
+class ExternalReview8Test(unittest.TestCase):
+    def test_session_parents_traversable(self):
+        fx = Fixture(self)
+        pm.setup_fpm(fx.m, "8.5.1", pools_from="8.3.6",
+                     start=False)
+        path = pm.pool_runtime_dir(fx.m, "8.5.1", "www", "sessions")
+        self.assertIn("php-manager-runtime", str(path))
+        for parent in (path.parent.parent, path.parent):
+            self.assertTrue(parent.stat().st_mode & 0o001,
+                            oct(parent.stat().st_mode))
+
+    def test_rollback_unchanged_no_restart_units(self):
+        fx = Fixture(self)
+        prepared = [({"kind": "service",
+                      "unit": "php8.3-fpm.service"}, None, None)]
+        units, _n, _s, _t = pm._derived_runtime_units(fx.m, prepared)
+        self.assertEqual(units, set())
+
+    def test_cron_sticky_dir_backup_rollback(self):
+        fx = Fixture(self)
+        spool = fx.root / "var/spool/cron/crontabs"
+        spool.mkdir(parents=True)
+        (spool / "www-data").write_text("* * * * * true\n")
+        spool.chmod(0o1730)
+        backup = pm.Backup(fx.m, "manual")
+        backup.snapshot(spool)
+        backup_id = backup.save()
+        spool.chmod(0o755)
+        pm.restore_backup(fx.m, backup_id)
+        self.assertEqual(oct(spool.stat().st_mode & 0o7777),
+                         "0o1730")
+
+    def test_var_run_socket_consumer(self):
+        fx = Fixture(self)
+        pool = fx.root / "etc/php/8.3/fpm/pool.d/www.conf"
+        pool.write_text(pool.read_text().replace(
+            "/run/php/php8.3-fpm.sock", "/run/php/custom.sock"))
+        site = fx.root / "etc/nginx/sites-available/example.test"
+        site.write_text(site.read_text().replace(
+            "/run/php/php8.3-fpm.sock",
+            "/var/run/php/custom.sock"))
+        self.assertIn("site:example.test",
+                      fx.m.consumers_of("8.3.6"))
+        self.assertIsNotNone(fx.m.pool_for_socket(
+            "/var/run/php/custom.sock"))
+
+    def test_conditional_set_unknown(self):
+        fx = Fixture(self)
+        site = fx.root / "etc/nginx/sites-available/cond.test"
+        site.write_text(
+            "server { server_name cond.test; root /var/www/x;\n"
+            " set $sock unix:/run/php/php8.3-fpm.sock;\n"
+            " if ($arg_x) { set $sock "
+            "unix:/run/php/php7.4-fpm.sock; }\n"
+            " location / { fastcgi_pass $sock; } }\n")
+        (fx.root / "etc/nginx/sites-enabled/cond.test"
+         ).symlink_to(site)
+        consumers = fx.m.consumers_of("8.3.6")
+        self.assertTrue(any("cond.test" in c for c in consumers),
+                        consumers)
+
+    def test_running_bare_php(self):
+        self.assertTrue(pm.running_consumer_match(
+            "/usr/bin/php /var/www/app/artisan queue:work",
+            "8.3.6", exe="/usr/bin/php8.3"))
+        self.assertTrue(pm.running_consumer_match(
+            "/usr/bin/php-cgi8.3 -b 127.0.0.1:9000", "8.3.6"))
+        self.assertFalse(pm.running_consumer_match(
+            "tail -f /var/log/php8.3-fpm.log", "8.3.6"))
+
+    def test_memory_limit_dynamic_override_unparseable(self):
+        fx = Fixture(self)
+        pool = fx.root / "etc/php/8.3/fpm/pool.d/www.conf"
+        pool.write_text(pool.read_text()
+                        + "php_value[memory_limit] = 128M\n"
+                        + "php_admin_value[memory_limit] = "
+                          "${PHP_MEM}\n")
+        entry = [p for p in fx.m.parse_pools()
+                 if p["name"] == "www"
+                 and p["version"] == "8.3"][0]
+        self.assertEqual(entry["memory_limit"], "unparseable")
+        self.assertIsNone(pm.pool_child_bytes(fx.m, entry))
+
+    def test_rollback_restores_mode_only_change(self):
+        fx = Fixture(self)
+        target = fx.root / "etc/nginx/nginx.conf"
+        target.chmod(0o644)
+        backup = pm.Backup(fx.m, "manual")
+        backup.snapshot(target)
+        backup_id = backup.save()
+        target.chmod(0o600)
+        pm.restore_backup(fx.m, backup_id)
+        self.assertEqual(oct(target.stat().st_mode & 0o777),
+                         "0o644")

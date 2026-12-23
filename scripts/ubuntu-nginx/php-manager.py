@@ -106,6 +106,15 @@ SITE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\Z")
 POOL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 
 
+def normalize_socket_path(value):
+    """Ubuntu /var/run is a symlink to /run: the same socket
+    spelled either way must match."""
+    text = str(value).strip()
+    if text.startswith("/var/run/"):
+        return "/run/" + text[len("/var/run/"):]
+    return text
+
+
 def json_loads_safe(raw):
     """json.loads that cannot crash on deeply nested input."""
     try:
@@ -1349,8 +1358,10 @@ class Manager:
 
     def pool_for_socket(self, socket):
         """Pool config entry serving a socket, or None."""
+        wanted = normalize_socket_path(socket)
         for entry in self.parse_pools():
-            if entry["listen"] == socket:
+            if entry["listen"] and normalize_socket_path(
+                    entry["listen"]) == wanted:
                 return entry
         return None
 
@@ -2461,14 +2472,17 @@ class Manager:
                 for kind in ("php_value", "php_admin_value"):
                     found = re.findall(
                         r"(?m)^\s*" + kind
-                        + r"\[memory_limit\]\s*=\s*"
-                        r"[\"']?(-?\d+[KMGkmg]?)[\"']?", body)
+                        + r"\[memory_limit\]\s*=\s*([^\s;#]+)",
+                        body)
                     if found:
-                        mem_limit = found[-1]
-                if re.search(r"(?m)^\s*php_(?:admin_)?value"
-                             r"\[memory_limit\]\s*=", body) \
-                        and mem_limit is None:
-                    mem_limit = "unparseable"
+                        token = found[-1].strip("\"'")
+                        # Full-token validation: ${VAR}, 1.5G,
+                        # 128MB must not partial-match to a
+                        # small number. The winning override
+                        # being unparseable fails closed even
+                        # when an earlier value parsed.
+                        mem_limit = token if parse_php_size(
+                            token) is not None else "unparseable"
                 pools.append({
                     "file": real, "name": name,
                     "listen": field("listen"),
@@ -2610,12 +2624,22 @@ class Manager:
             # Simple set $var value; resolution (same file).
             variables = dict(re.findall(
                 r"\bset\s+(\$\w+)\s+([^;]+);", clean))
+            all_sets = {}
+            for var_name, var_value in re.findall(
+                    r"\bset\s+(\$\w+)\s+([^;]+);", clean):
+                all_sets.setdefault(var_name, set()).add(
+                    var_value.strip())
             for block in server_blocks(clean):
                 name = re.search(r"server_name\s+([^;]+);", block)
                 root = re.search(r"(?<![\w-])root\s+([^;]+);", block)
                 block_vars = dict(variables)
                 block_vars.update(dict(re.findall(
                     r"\bset\s+(\$\w+)\s+([^;]+);", block)))
+                block_sets = {}
+                for var_name, var_value in re.findall(
+                        r"\bset\s+(\$\w+)\s+([^;]+);", block):
+                    block_sets.setdefault(var_name, set()).add(
+                        var_value.strip())
                 passes, site_unknown, raw_passes = [], [], []
                 snippet_files = []
                 for inc in re.findall(r"\binclude\s+([^;]+);",
@@ -2650,6 +2674,17 @@ class Manager:
                     target = target.strip()
                     raw_passes.append(target)
                     if target.startswith("$"):
+                        # Conditional/multiple set: the serving
+                        # version is data-dependent. Resolving
+                        # to the last set is fail-open for
+                        # retire; mark unknown instead.
+                        values = block_sets.get(target) or \
+                            all_sets.get(target) or set()
+                        if len(values) > 1:
+                            site_unknown.append(
+                                f"fastcgi_pass {target} "
+                                "(conditional/multiple set)")
+                            continue
                         resolved = block_vars.get(target)
                         if resolved is None:
                             site_unknown.append(
@@ -2883,13 +2918,13 @@ class Manager:
         unresolvable dependency => refuse disable/remove)."""
         consumers = []
         branch = branch_of(version)
-        sockets = {self.socket_path(version)}
+        sockets = {normalize_socket_path(self.socket_path(version))}
         for pool in self.parse_pools():
             if pool["listen"] and (
                     pool.get("version") in (version, branch)
                     or f"php{branch}" in pool["listen"]
                     or f"php-src-{version}" in pool["listen"]):
-                sockets.add(pool["listen"])
+                sockets.add(normalize_socket_path(pool["listen"]))
         # TCP pools: listen=9000 / 127.0.0.1:9000 / localhost:9000
         # / [::1]:9000 are the same endpoint.
         def tcp_port(value):
@@ -2904,7 +2939,8 @@ class Manager:
         tcp_ports.discard(None)
         for site in self.parse_sites():
             for target in site["fastcgi_pass"]:
-                clean = target.replace("unix:", "")
+                clean = normalize_socket_path(
+                    target.replace("unix:", ""))
                 if clean in sockets or f"php{branch}-fpm" in clean \
                         or f"php-src-{version}" in clean \
                         or (tcp_port(clean) is not None
@@ -2999,7 +3035,13 @@ class Manager:
                         "utf-8", errors="replace")
             except OSError:
                 continue
-            if running_consumer_match(cmdline, version):
+            try:
+                exe = os.readlink(entry / "exe")
+            except OSError:
+                exe = None
+            if running_consumer_match(
+                    cmdline, version, exe=exe,
+                    default_version=self.default_cli()["version"]):
                 found.append(f"process:{entry.name}")
                 if len(found) >= 20:
                     break
@@ -3212,7 +3254,8 @@ def php_refs(text):
 
 
 
-def running_consumer_match(cmdline, version):
+def running_consumer_match(cmdline, version, exe=None,
+                           default_version=None):
     """True when a live cmdline is a consumer of this PHP, not
     the version's own FPM master/workers (which retire stops)
     and not a bystander mentioning the string (log tail)."""
@@ -3227,12 +3270,37 @@ def running_consumer_match(cmdline, version):
         return False
     patterns = [
         re.compile(rf"/opt/php-{re.escape(version)}/bin/php\b"),
-        re.compile(rf"(?:^|\s|/)php{re.escape(branch)}(?:\s|$)"),
-        re.compile(rf"/usr/bin/php{re.escape(branch)}\b"),
+        re.compile(rf"(?:^|\s|/)php(?:-cgi)?{re.escape(branch)}"
+                   r"(?:\s|$)"),
+        re.compile(rf"/usr/bin/php(?:-cgi)?{re.escape(branch)}\b"),
         re.compile(rf"php-src-{re.escape(version)}/fpm\.sock"),
         re.compile(rf"php{re.escape(branch)}-fpm\.sock"),
     ]
-    return any(pattern.search(cmdline) for pattern in patterns)
+    if any(pattern.search(cmdline) for pattern in patterns):
+        return True
+    # Bare `php` worker: cmdline carries no version. The exe
+    # symlink is authoritative (real binary, even if deleted
+    # after a CLI switch); without it, bare php counts when
+    # the default CLI is this version.
+    argv0 = cmdline.strip().split(" ", 1)[0]
+    bare = Path(argv0).name in ("php", "php-cgi") or (
+        Path(argv0).name == "env"
+        and re.search(r"(?:^|\s)php(?:\s|$)", cmdline))
+    if exe:
+        exe_clean = exe.replace(" (deleted)", "")
+        if f"/opt/php-{version}/" in exe_clean or \
+                Path(exe_clean).name in (
+                    f"php{branch}", f"php-cgi{branch}",
+                    f"php-fpm{branch}"):
+            return True
+        if bare and Path(exe_clean).name in ("php", "php-cgi"):
+            # Started via /usr/bin/php before a CLI switch:
+            # version unprovable from exe name alone when the
+            # alternatives target moved. Fail closed.
+            return default_version in (None, version) or \
+                exe.endswith(" (deleted)")
+        return False
+    return bool(bare and default_version == version)
 
 
 # ---------------------------------------------------------------------------
@@ -3240,13 +3308,17 @@ def running_consumer_match(cmdline, version):
 # avoided; these are plain functions taking the manager for testability).
 # ---------------------------------------------------------------------------
 
-def _validate_metadata_fields(meta, label):
+def _validate_metadata_fields(meta, label, kind=None):
     """SEC-009/011: structural validation of captured metadata."""
     if not isinstance(meta, dict):
         raise ManagerError(f"Backup metadata invalid: {label}", 4)
     mode = meta.get("mode")
+    # Sticky bit is legitimate on directories (cron spool
+    # 1730); setuid/setgid never are.
     if not isinstance(mode, str) or not re.fullmatch(r"0o[0-7]{3,4}", mode) \
-            or int(mode, 8) & 0o7000:
+            or int(mode, 8) & 0o6000 \
+            or (int(mode, 8) & 0o1000
+                and (kind or meta.get("type")) != "dir"):
         raise ManagerError(f"Backup mode invalid: {label}", 4)
     for field in ("uid", "gid"):
         if not isinstance(meta.get(field), int) or meta[field] < 0 \
@@ -3391,7 +3463,7 @@ def _validate_backup(m, backup_id, allow_legacy=False):
                 if not isinstance(target, str) or not target or "\0" in target:
                     raise ManagerError("Backup symlink target invalid", 4)
                 if schema == 3:
-                    _validate_metadata_fields(entry, raw)
+                    _validate_metadata_fields(entry, raw, etype)
                 prepared.append((entry, path, None))
             elif etype in ("file", "dir"):
                 copy_rel = entry.get("copy")
@@ -3421,14 +3493,16 @@ def _validate_backup(m, backup_id, allow_legacy=False):
                 mode = entry.get("mode")
                 if not isinstance(mode, str) \
                         or not re.fullmatch(r"0o[0-7]{3,4}", mode) \
-                        or int(mode, 8) & 0o7000:
+                        or int(mode, 8) & 0o6000 \
+                        or (int(mode, 8) & 0o1000
+                            and etype != "dir"):
                     raise ManagerError("Backup mode invalid", 4)
                 for field in ("uid", "gid"):
                     if field in entry and (not isinstance(entry[field], int)
                                            or entry[field] < 0):
                         raise ManagerError("Backup ownership invalid", 4)
                 if schema == 3:
-                    _validate_metadata_fields(entry, raw)
+                    _validate_metadata_fields(entry, raw, etype)
                     if etype == "dir":
                         # SEC-009: node metadata must describe exactly
                         # the copied tree (names/types/symlink targets).
@@ -4328,7 +4402,7 @@ def _derived_runtime_units(m, prepared):
     systemd_touched = False
     for entry, path, copy in prepared:
         if entry.get("kind") == "service":
-            units.add(entry["unit"])
+            continue  # state reconciled separately, no restart
         elif entry.get("kind") == "supervisor":
             supervisor.add(entry["program"])
         elif entry.get("kind") == "path" and path is not None:
@@ -4556,7 +4630,7 @@ def _entry_changed(m, entry, path):
     entry (item 2: unchanged trees are not swapped and their
     services are not restarted)."""
     if entry.get("kind") != "path" or path is None:
-        return True
+        return False
     kind = entry.get("type")
     try:
         if kind == "missing":
@@ -4564,11 +4638,23 @@ def _entry_changed(m, entry, path):
         if kind == "symlink":
             return not path.is_symlink() or \
                 os.readlink(path) != entry.get("target")
-        if kind == "file":
-            return not path.is_file() or path.is_symlink() or \
-                file_digest(path) != entry.get("sha256")
-        if kind == "dir":
-            return not path.is_dir() or path.is_symlink() or \
+        if kind in ("file", "dir"):
+            if path.is_symlink() or not path.exists():
+                return True
+            info = path.lstat()
+            if entry.get("mode") is not None and \
+                    oct(stat.S_IMODE(info.st_mode)) != entry["mode"]:
+                return True
+            if entry.get("uid") is not None and \
+                    info.st_uid != entry["uid"]:
+                return True
+            if entry.get("gid") is not None and \
+                    info.st_gid != entry["gid"]:
+                return True
+            if kind == "file":
+                return not path.is_file() or \
+                    file_digest(path) != entry.get("sha256")
+            return not path.is_dir() or \
                 tree_digest(path) != entry.get("sha256")
     except OSError:
         return True
@@ -6733,22 +6819,13 @@ def configured_memory_limit_bytes(m, version):
         except OSError:
             continue
         for value in re.findall(
-                r"^\s*memory_limit\s*=\s*[\"']?(-?\d+[KMGkmg]?)",
+                r"^\s*memory_limit\s*=\s*([^\s;#]+)",
                 text, re.M):
-            parsed = parse_php_size(value)
-            if parsed is not None:
-                result = parsed
-    if result is None:
-        for ini in files:
-            if not ini.is_file():
-                continue
-            try:
-                text = ini.read_text(encoding="utf-8",
-                                     errors="replace")
-            except OSError:
-                return -1  # unreadable config: fail closed
-            if re.search(r"(?m)^\s*memory_limit\s*=", text):
-                return -1  # configured but unparseable
+            parsed = parse_php_size(value.strip("\"'"))
+            # Last assignment wins even when unparseable
+            # (${VAR} expansion, 1.5G): fail closed, never
+            # keep an earlier smaller value.
+            result = parsed if parsed is not None else -1
     return PHP_DEFAULT_MEMORY_LIMIT if result is None else result
 
 
@@ -6947,7 +7024,8 @@ def pool_runtime_dir(m, version, pool, kind):
     """Session/upload-temp dir OUTSIDE the FPM unit PrivateTmp:
     sessions must survive FPM restart and be visible to CLI/
     worker processes, like /var/lib/php/sessions on Ubuntu."""
-    return m.p(f"/var/lib/php-manager/{kind}/{version}-{pool}")
+    return m.p(f"/var/lib/php-manager-runtime/{kind}/"
+               f"{version}-{pool}")
 
 
 def ensure_pool_runtime_dirs(m, version):
@@ -6962,6 +7040,13 @@ def ensure_pool_runtime_dirs(m, version):
             continue
         for kind in ("sessions", "tmp"):
             path = pool_runtime_dir(m, version, pool["name"], kind)
+            # Parents must be traversable by pool workers:
+            # 0711 root:root (x only, no listing). The state
+            # dir /var/lib/php-manager stays 0700.
+            for parent in (path.parent.parent, path.parent):
+                parent.mkdir(parents=True, exist_ok=True)
+                if not parent.is_symlink():
+                    chmod_dir_no_follow(parent, 0o711)
             if path.is_symlink():
                 raise ManagerError(
                     f"Refusing symlinked pool {kind} dir: {path}", 4)
@@ -7232,6 +7317,22 @@ def setup_fpm(m, version, backup=None, pools_from=None, start=True):
             pass
         m.write_system_file(path, content, mode)
         return True
+    # Migrate pre-fix session/tmp paths out of the 0700 state
+    # dir in existing pool files (workers could not traverse).
+    for conf in sorted(pool_dir.glob("*.conf")):
+        try:
+            text = read_capped(conf, 16 * MIB)
+        except OSError:
+            continue
+        fixed = text.replace("/var/lib/php-manager/sessions/",
+                             "/var/lib/php-manager-runtime/sessions/")
+        fixed = fixed.replace("/var/lib/php-manager/tmp/",
+                              "/var/lib/php-manager-runtime/tmp/")
+        if fixed != text:
+            config_changed = write_if_changed(
+                conf, fixed,
+                min(conf.stat().st_mode & 0o777, 0o640)) \
+                or config_changed
     if "www" not in copied and not (pool_dir / "www.conf").exists():
         config_changed = write_if_changed(
             pool_dir / "www.conf", pool_content(m, version)) \

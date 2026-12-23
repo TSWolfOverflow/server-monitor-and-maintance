@@ -243,7 +243,7 @@ with `--confirm PRUNE`.
   ini-diff warning (memory/upload/timezone/session handler)
   for values NOT migrated from the old PHP.
 - Sessions and upload temp live per pool under
-  `/var/lib/php-manager/sessions/<version>-<pool>` and
+  `/var/lib/php-manager-runtime/sessions/<version>-<pool>` and
   `.../tmp/...` (outside the unit `PrivateTmp`, so sessions
   survive FPM restart and CLI/workers can see temp files).
   The unit also sets `NoNewPrivileges=true`: apps calling

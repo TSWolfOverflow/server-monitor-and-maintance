@@ -657,16 +657,34 @@ def cgroup_enforcement(m):
     m._cgroup_checked = result
     return result
 
+def _whole_block_device(device, sysfs_root="/sys/dev/block"):
+    """Resolve a partition to its parent disk using kernel topology."""
+    try:
+        entry = (Path(sysfs_root) / device).resolve(strict=True)
+        if (entry / "partition").exists():
+            entry = entry.parent
+        result = (entry / "dev").read_text().strip()
+    except OSError as exc:
+        raise ManagerError(f"Cannot resolve I/O backing device {device}: {exc}") from exc
+    if not re.fullmatch(r"[0-9]+:[0-9]+", result):
+        raise ManagerError(f"Invalid I/O backing device for {device}: {result!r}")
+    return result
+
+
 def _scope_plan(m, budget, unit, timeout, work_dir):
-    """Scope argv plus the exact cgroup values the build process
-    must verify from inside its own scope before exec (SEC-026
-    acceptance: root-hierarchy controllers are not proof that
-    this scope's limits were applied by the kernel)."""
-    memory_max = budget.get("memory_max") or BUILD_PEAK_BYTES
+    """Request page-aligned limits and verify exact kernel values."""
+    page = os.sysconf("SC_PAGE_SIZE")
+    requested_max = budget.get("memory_max") or BUILD_PEAK_BYTES
+    # Align before passing values to systemd, so the request and kernel
+    # readback agree without permitting any increase over the budget.
+    memory_max = requested_max // page * page
+    memory_high = (memory_max * 4 // 5) // page * page
+    if memory_high <= 0:
+        raise ManagerError("Build memory budget is too small for a cgroup limit.")
     expected = {
         "unit": unit,
         "memory_max": memory_max,
-        "memory_high": int(memory_max * 0.8),
+        "memory_high": memory_high,
         "memory_swap_max": 0,
         "cpu_quota_percent": budget.get("cpu_quota_percent", 100),
         "tasks_max": budget.get("tasks_max", 256),
@@ -675,7 +693,7 @@ def _scope_plan(m, budget, unit, timeout, work_dir):
     }
     props = [
         f"MemoryMax={memory_max}",
-        f"MemoryHigh={int(memory_max * 0.8)}",
+        f"MemoryHigh={memory_high}",
         "MemorySwapMax=0",
         f"CPUQuota={budget.get('cpu_quota_percent', 100)}%",
         "CPUWeight=10",
@@ -684,19 +702,21 @@ def _scope_plan(m, budget, unit, timeout, work_dir):
         f"RuntimeMaxSec={timeout + 60}",
         "KillMode=control-group",
     ]
-    # IO bandwidth cap only when the backing block device resolves
-    # (overlay/tmpfs have no /dev/block node; IOWeight still set).
+    # Overlay/tmpfs may have no block device node. Keep the existing
+    # conditional bandwidth cap; if a backing block node exists, resolve
+    # its whole disk and require that exact disk to be limited in io.max.
     if work_dir:
-        try:
-            dev = os.stat(work_dir).st_dev
-            node = f"/dev/block/{os.major(dev)}:{os.minor(dev)}"
-            if os.path.exists(node):
-                props.append(f"IOReadBandwidthMax={node} 64M")
-                props.append(f"IOWriteBandwidthMax={node} 64M")
-                expected["io_device"] = \
-                    f"{os.major(dev)}:{os.minor(dev)}"
-        except OSError:
-            pass
+        dev = os.stat(work_dir).st_dev
+        device = f"{os.major(dev)}:{os.minor(dev)}"
+        node = f"/dev/block/{device}"
+        if os.path.exists(node):
+            backing = _whole_block_device(device)
+            node = f"/dev/block/{backing}"
+            if not os.path.exists(node):
+                raise ManagerError(f"I/O backing device node unavailable: {node}")
+            props.append(f"IOReadBandwidthMax={node} 64M")
+            props.append(f"IOWriteBandwidthMax={node} 64M")
+            expected["io_device"] = backing
     argv = ["systemd-run", "--scope", "--collect", "--quiet",
             f"--unit={unit}"]
     for prop in props:

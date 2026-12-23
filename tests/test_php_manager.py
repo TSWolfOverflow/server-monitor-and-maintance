@@ -89,6 +89,92 @@ class ManagerTests(unittest.TestCase):
       proc.write_text("0::/\n")
       self.assertTrue(m.verify_scope_limits({"unit": "example.scope"}, root, proc))
 
+  def test_scope_memory_limits_aligned_before_request(self):
+    for page in (4096, 65536):
+      with self.subTest(page=page), patch.object(m.os, "sysconf", return_value=page):
+        requested = 928*m.MIB + 123
+        argv, expected = m._scope_plan(None, {"memory_max": requested},
+                                        "example.scope", 60, None)
+        self.assertEqual(expected["memory_max"], requested // page * page)
+        self.assertEqual(expected["memory_high"], (expected["memory_max"]*4//5)//page*page)
+        self.assertIn(f"MemoryMax={expected['memory_max']}", argv)
+        self.assertIn(f"MemoryHigh={expected['memory_high']}", argv)
+        self.assertLessEqual(expected["memory_max"], requested)
+        if page == 4096:
+          self.assertEqual(expected["memory_high"], 778461184)
+
+  def test_whole_block_device_partition_and_whole_disk(self):
+    for disk, part in (("sda", "sda2"), ("nvme0n1", "nvme0n1p2")):
+      with self.subTest(disk=disk), tempfile.TemporaryDirectory() as root:
+        root = Path(root)
+        sysfs = root / "dev" / "block"
+        sysfs.mkdir(parents=True)
+        disk_dir = root / "devices" / disk
+        part_dir = disk_dir / part
+        part_dir.mkdir(parents=True)
+        (disk_dir / "dev").write_text("8:0\n")
+        (part_dir / "dev").write_text("8:2\n")
+        (part_dir / "partition").write_text("2\n")
+        (sysfs / "8:0").symlink_to(disk_dir)
+        (sysfs / "8:2").symlink_to(part_dir)
+        self.assertEqual(m._whole_block_device("8:2", sysfs), "8:0")
+        self.assertEqual(m._whole_block_device("8:0", sysfs), "8:0")
+        with self.assertRaises(m.ManagerError):
+          m._whole_block_device("8:99", sysfs)
+
+  def test_scope_requests_io_for_whole_disk(self):
+    from types import SimpleNamespace
+    with patch.object(m.os, "stat", return_value=SimpleNamespace(st_dev=os.makedev(8, 2))), \
+         patch.object(m.os.path, "exists", side_effect=lambda p: p in ("/dev/block/8:2", "/dev/block/8:0")), \
+         patch.object(m, "_whole_block_device", return_value="8:0") as resolve:
+      argv, expected = m._scope_plan(None, {"memory_max": 928*m.MIB}, "example.scope", 60, "/var/lib")
+      resolve.assert_called_once_with("8:2")
+      self.assertEqual(expected["io_device"], "8:0")
+      self.assertIn("IOReadBandwidthMax=/dev/block/8:0 64M", argv)
+      self.assertIn("IOWriteBandwidthMax=/dev/block/8:0 64M", argv)
+      self.assertNotIn("IOReadBandwidthMax=/dev/block/8:2 64M", argv)
+
+  def test_scope_refuses_missing_parent_device_node(self):
+    from types import SimpleNamespace
+    with patch.object(m.os, "stat", return_value=SimpleNamespace(st_dev=os.makedev(8, 2))), \
+         patch.object(m.os.path, "exists", side_effect=lambda p: p == "/dev/block/8:2"), \
+         patch.object(m, "_whole_block_device", return_value="8:0"):
+      with self.assertRaises(m.ManagerError):
+        m._scope_plan(None, {"memory_max": 928*m.MIB}, "example.scope", 60, "/var/lib")
+
+  def test_scope_verify_reported_values_and_fail_closed(self):
+    with tempfile.TemporaryDirectory() as root, patch.object(m.os, "sysconf", return_value=4096):
+      root = Path(root)
+      scope = root / "system.slice/example.scope"
+      scope.mkdir(parents=True)
+      proc = root / "self-cgroup"
+      proc.write_text("0::/system.slice/example.scope\n")
+      _, expected = m._scope_plan(None, {"memory_max": 928*m.MIB, "cpu_quota_percent": 50},
+                                  "example.scope", 60, None)
+      expected["io_device"] = "8:0"
+      values = {
+        "memory.max": "973078528", "memory.high": "778461184",
+        "memory.swap.max": "0", "pids.max": "256", "cpu.max": "50000 100000",
+        "io.max": "8:0 rbps=64000000 wbps=64000000 riops=max wiops=max",
+      }
+      for name, value in values.items():
+        (scope / name).write_text(value + "\n")
+      self.assertEqual(m.verify_scope_limits(expected, root, proc), [])
+      for name, bad in (
+        ("memory.high", "778465280"), ("memory.max", "max"),
+        ("memory.swap.max", "max"), ("cpu.max", "max 100000"),
+        ("pids.max", "max"),
+        ("io.max", "8:2 rbps=64000000 wbps=64000000"),
+        ("io.max", "8:0 rbps=max wbps=64000000"),
+        ("io.max", "8:0 rbps=999999999 wbps=64000000"),
+      ):
+        with self.subTest(name=name, bad=bad):
+          (scope / name).write_text(bad + "\n")
+          self.assertTrue(m.verify_scope_limits(expected, root, proc))
+          (scope / name).write_text(values[name] + "\n")
+      (scope / "io.max").unlink()
+      self.assertTrue(m.verify_scope_limits(expected, root, proc))
+
   def test_dry_run_no_install_or_mutations(self):
     with patch.object(m, "fetch_json", return_value=self.raw), \
          patch.object(m, "install", side_effect=AssertionError("mutated")), \

@@ -316,8 +316,14 @@ class ReviewFixTest(unittest.TestCase):
             " include snippets/loc.conf; }\n")
         (fx.root / "etc/nginx/sites-enabled/loc.test").symlink_to(site)
         consumers = fx.m.consumers_of("8.3.6")
-        self.assertTrue(any(c.startswith("unknown:")
-                            for c in consumers), consumers)
+        # Round 4: snippet pass attributed to including site,
+        # no permanent unknown; switch refuses clearly.
+        self.assertIn("site:loc.test", consumers)
+        self.assertFalse(any("snippet" in c for c in consumers),
+                         consumers)
+        with self.assertRaises(pm.ManagerError):
+            pm.switch_site(fx.m, "loc.test", "8.5.1",
+                           allow_missing=True)
 
     def test_nice_ionice_apt_is_mutating(self):
         self.assertTrue(pm._is_mutating_command(

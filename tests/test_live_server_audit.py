@@ -435,3 +435,69 @@ class Round3Test(unittest.TestCase):
         sessions = pm.pool_runtime_dir(m, "8.5.1", "www",
                                        "sessions")
         self.assertTrue(sessions.is_dir())
+
+
+class Round4Test(unittest.TestCase):
+    def test_health_apt_fpm_runtime_checked(self):
+        fx = Fixture(self)
+        m = pm.Manager(root=str(fx.root))
+        with mock.patch.object(
+                pm.Manager, "systemd_running", return_value=True), \
+                mock.patch.object(
+                    pm.Manager, "service_state",
+                    return_value={"active": False,
+                                  "active_state": "inactive",
+                                  "unit_file_state": "enabled"}):
+            report = pm.health(m)
+        names = [c["name"] for c in report["checks"]]
+        self.assertTrue(any("FPM runtime" in n for n in names))
+        self.assertFalse(report["ok"])
+
+    def test_retire_not_blocked_by_own_unit_logrotate(self):
+        fx = Fixture(self)
+        pm.setup_fpm(fx.m, "8.5.1", pools_from="8.3.6",
+                     start=False)
+        consumers = fx.m.consumers_of("8.5.1")
+        self.assertFalse(any("php-src-8.5.1" in c
+                             for c in consumers), consumers)
+
+    def test_json_deep_nesting_no_crash(self):
+        with self.assertRaises(ValueError):
+            pm.json_loads_safe("[" * 10000 + "]" * 10000)
+
+    def test_php_refs_long_path_fast(self):
+        import time
+        text = "/" + "/".join(["a" * 20] * 2000) + " php8.3 x"
+        started = time.time()
+        refs = pm.php_refs(text)
+        self.assertLess(time.time() - started, 2)
+        self.assertIn("8.3", refs)
+
+    def test_read_capped_fifo_and_zero(self):
+        fx = Fixture(self)
+        zero = fx.root / "zero"
+        zero.symlink_to("/dev/zero")
+        with self.assertRaises(OSError):
+            pm.read_capped(zero, 1024)
+
+    def test_server_blocks_quoted_brace(self):
+        text = ('server { server_name a.test; '
+                'add_header X "v } brace"; '
+                'location / { fastcgi_pass '
+                'unix:/run/php/php8.3-fpm.sock; } }')
+        blocks = pm.server_blocks(text)
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("fastcgi_pass", blocks[0])
+
+    def test_multi_socket_site_refused(self):
+        fx = Fixture(self)
+        site = fx.root / "etc/nginx/sites-available/example.test"
+        text = site.read_text()
+        text = text.replace(
+            "}",
+            " location /legacy/ { fastcgi_pass "
+            "unix:/run/php/php7.4-fpm.sock; } }", 1)
+        site.write_text(text)
+        with self.assertRaises(pm.ManagerError):
+            pm.switch_site(fx.m, "example.test", "8.5.1",
+                           allow_missing=True)

@@ -696,3 +696,34 @@ Evidence: unit 166 PASS (1 skipped under root), sandbox
 integration PASS. NOT_RUN: real-host integration, 2/4 GiB
 cgroup build, reboot, production. Production GO still NOT
 claimed.
+
+## Re-audit round 4 (fuzz, fault injection, real config shapes, argv/env/TOCTOU)
+
+New angles: ~55k parser fuzz cases, 224 in-process + 46 SIGKILL
+fault-injection cases, 18 real-world config shapes, argv/env/
+TOCTOU/ReDoS. Confirmed defects fixed: health never checked APT
+FPM runtime (dead code from bad nesting; false-OK on the most
+common real host), retire managed blocked by its own unit/
+logrotate, auto-recovery leaked `.pre-rollback-*` config copies
+forever, OSError (disk full) bare traceback, deeply nested JSON
+RecursionError in 6 parsers (incl. journal abandon path),
+`php_refs` quadratic (42 KB = 3.5 s, user crontab could hang
+root for hours), FIFO/`/dev/zero` symlink hangs/OOM in config
+reads (now capped regular-file reads), `server_blocks`
+quadratic + quoted-brace truncation, snippet `fastcgi_pass`
+attributed to including site (switch refuses with clear
+message; no permanent unknown), multi-socket site switch
+refused instead of silently moving /legacy/, wrapper scripts
+any extension/shebang followed (missing = unknown; ELF
+binaries not followed), root directive not line-anchored,
+composer.json in parent dir capped, TCP localhost/[::1]
+direct switch, numeric parse bounds, root HOME/SUDO_UID/LANG/
+TMPDIR env trust, fd-based write chmod/chown/verify,
+create-site resolved docroot, run_limited tail read, retire
+removes own logrotate. Independent diff review caught and
+fixed 3 more High in the round-4 diff itself (wrapper ELF
+unknown spam, `/php` substring skipping real wrappers,
+missing-scope snapshot vs restore allowlist). Evidence: unit
+174 PASS (1 skipped under root), sandbox PASS. NOT_RUN:
+real-host integration, 2/4 GiB cgroup build (BLOCKED),
+reboot, production. **Production still NO-GO.**

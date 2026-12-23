@@ -263,3 +263,15 @@ with `--confirm PRUNE`.
   older than 7 days loses `supported`, older than 30 days is
   refused), `switch-site --pool <name>`, `retire --mask`,
   `prune-backups --keep N`, `install --expected-sha256 <pin>`.
+
+Exit codes: `0` success; `2` usage/invalid input; `3` refusal
+(not found, confirm token wrong/missing, parity/consumer gate,
+lock held); `4` operation/health failure (incl. disk-full and
+permission errors); `5` network/supply-chain failure; `130`
+interrupted. The interactive menu reports errors inline and
+exits `0` on quit. `--json` is available on inventory,
+discover, plan, backup, backups and health; `--switch-sites`
+on install/upgrade switches every direct-socket website after
+install; global `--version` prints the tool version. Detailed
+error messages are in English even with `--lang vi` (menu and
+main messages are translated, ASCII Vietnamese).

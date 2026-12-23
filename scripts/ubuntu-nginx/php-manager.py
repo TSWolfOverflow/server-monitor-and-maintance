@@ -30,7 +30,7 @@ import time
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -890,6 +890,7 @@ def _manifest_key(manager, create=False):
     key = secrets.token_bytes(32)
     fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                  | os.O_NOFOLLOW, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(key.hex() + "\n")
         handle.flush()
@@ -1176,6 +1177,7 @@ class Backup:
         tmp = self.dir / f".manifest.json.tmp-{secrets.token_hex(6)}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                      | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 write_all(handle.fileno(),
@@ -1439,6 +1441,7 @@ class Manager:
         return self.run(cmd, capture=True, **kw).stdout or ""
 
     def write_system_file(self, path, content, mode=0o644):
+        self._clear_parse_cache()
         path = Path(path)
         if mode & 0o7000:
             raise ManagerError(f"Refusing setuid/setgid mode for {path}", 4)
@@ -1530,6 +1533,7 @@ class Manager:
                 f"Checksum mismatch after privileged install: {path}", 4)
 
     def remove_system_path(self, path):
+        self._clear_parse_cache()
         """SEC-015/016: deletion only inside the managed namespace,
         never a generic rm -rf authorization."""
         path = Path(path)
@@ -1593,6 +1597,7 @@ class Manager:
         try:
             fd = os.open(self.state_dir / "lock",
                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            os.fchmod(fd, 0o600)
         except OSError as exc:
             raise ManagerError(
                 f"Cannot open lock file in {self.state_dir}: "
@@ -1602,7 +1607,16 @@ class Manager:
         handle = os.fdopen(fd, "a+")
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as flock_exc:
+            import errno as _errno
+            if flock_exc.errno not in (_errno.EWOULDBLOCK,
+                                       _errno.EACCES):
+                handle.close()
+                raise ManagerError(
+                    f"Cannot lock state dir {self.state_dir}: "
+                    f"{flock_exc}. The state dir must be on a "
+                    "local filesystem supporting flock (not NFS).",
+                    4) from flock_exc
             holder = ""
             try:
                 handle.seek(0)
@@ -1651,6 +1665,7 @@ class Manager:
                 pass
             fd = os.open(log_path, os.O_WRONLY | os.O_CREAT
                          | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as handle:
                 handle.write(line)
         except Exception:
@@ -1973,7 +1988,11 @@ class Manager:
                 return rows, queried + " (cache)"
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise ManagerError(
-                    self.t("err_discovery", error=f"no cache: {exc}"), 5)
+                    self.t("err_discovery",
+                           error=f"discovery cache invalid, old "
+                                 f"or missing ({exc}); delete "
+                                 f"{cache} and re-run discover "
+                                 f"online"), 5)
         try:
             rows = parse_active(fetch_json(ACTIVE_URL))
         except Exception as exc:
@@ -2343,6 +2362,9 @@ class Manager:
         return sorted((before - after) - {"mysqlnd", "pdo"})
 
     def parse_pools(self):
+        return self._cached_parse("parse_pools", self._parse_pools_uncached)
+
+    def _parse_pools_uncached(self):
         """Every pool of every known master, following include=.
 
         Item 6: multiple pools per file, include chains and
@@ -2534,7 +2556,26 @@ class Manager:
                             visit(entry, 0)
         return files, unknowns
 
+    def _cached_parse(self, name, builder):
+        # Opt-in only (inventory/plan batch): a stale parse
+        # across mutations would be a safety bug, so default
+        # is always fresh; writes clear the cache regardless.
+        if not getattr(self, "_parse_cache_enabled", False):
+            return builder()
+        cache = getattr(self, "_parse_cache", None)
+        if cache is None:
+            cache = self._parse_cache = {}
+        if name not in cache:
+            cache[name] = builder()
+        return cache[name]
+
+    def _clear_parse_cache(self):
+        self._parse_cache = {}
+
     def parse_sites(self):
+        return self._cached_parse("sites", self._parse_sites_uncached)
+
+    def _parse_sites_uncached(self):
         files, unknowns = self._nginx_config_files()
         # Upstreams across the whole include tree.
         upstreams = {}
@@ -2547,6 +2588,7 @@ class Manager:
                 upstreams.setdefault(match.group(1), []).extend(
                     servers)
         sites = []
+        file_map = {str(path): text for path, text in files}
         pending_snippet = []
         attributed = set()
         for real, text in files:
@@ -2568,7 +2610,6 @@ class Manager:
             # Simple set $var value; resolution (same file).
             variables = dict(re.findall(
                 r"\bset\s+(\$\w+)\s+([^;]+);", clean))
-            file_map = {str(path): text for path, text in files}
             for block in server_blocks(clean):
                 name = re.search(r"server_name\s+([^;]+);", block)
                 root = re.search(r"(?<![\w-])root\s+([^;]+);", block)
@@ -2674,6 +2715,9 @@ class Manager:
         return sites
 
     def parse_workers(self):
+        return self._cached_parse("parse_workers", self._parse_workers_uncached)
+
+    def _parse_workers_uncached(self):
         workers = []
         locations = []
         for systemd_dir in (self.p("/etc/systemd/system"),
@@ -2962,6 +3006,15 @@ class Manager:
         return found
 
     def inventory(self):
+        self._parse_cache_enabled = True
+        self._clear_parse_cache()
+        try:
+            return self._inventory_uncached()
+        finally:
+            self._parse_cache_enabled = False
+            self._clear_parse_cache()
+
+    def _inventory_uncached(self):
         installed = []
         for row in self.installed():
             entry = dict(row)
@@ -3283,8 +3336,10 @@ def _validate_backup(m, backup_id, allow_legacy=False):
         pass
     else:
         raise ManagerError(
-            f"Unsupported backup schema {schema!r}; legacy backups "
-            "need --allow-legacy-backup", 4)
+            f"Unsupported backup schema {schema!r}: schema 2 "
+            "needs --allow-legacy-backup; other schemas are no "
+            "longer restorable by this version (restore from "
+            "the external snapshot instead)", 4)
     entries = manifest.get("entries")
     if not isinstance(entries, list) or len(entries) > 10000:
         raise ManagerError("Backup manifest entries invalid", 4)
@@ -5330,8 +5385,8 @@ def list_backups(m):
             and not entry.is_symlink() else 0
         if manifest.exists() and not entry.is_symlink():
             try:
-                data = json.loads(manifest.read_text(
-                    encoding="utf-8", errors="replace"))
+                data = json_loads_safe(
+                    read_capped(manifest, 16 * MIB))
                 if not isinstance(data, dict):
                     raise ValueError("manifest not an object")
                 rows.append({"id": entry.name,
@@ -5350,8 +5405,16 @@ def list_backups(m):
                          "incomplete": True,
                          "foreign": not bool(
                              BACKUP_ID_RE.fullmatch(entry.name))})
-    rows.sort(key=lambda row: (str(row.get("created_at") or ""),
-                               row["id"]), reverse=True)
+    # Clock skew: a future created_at (NTP step) must not make
+    # prune keep that backup and delete the real newest.
+    horizon = (datetime.now(timezone.utc)
+               + timedelta(days=1)).isoformat()
+    def sort_key(row):
+        created = str(row.get("created_at") or "")
+        if created > horizon:
+            created = ""  # untrusted: sorts oldest, by id next
+        return (created, row["id"])
+    rows.sort(key=sort_key, reverse=True)
     return rows
 
 def backup_usage(m):
@@ -8362,6 +8425,10 @@ def switch_all_sites(m, version, allow_missing=False):
     A failure stops the bulk run and reports exactly which sites
     already moved; remaining sites are untouched."""
     sites = m.parse_sites()
+    if len(sites) > 20 and not m.dry_run:
+        print(f"Bulk switch: {len(sites)} site(s), one at a "
+              f"time, about {3 * len(sites)} backups will be "
+              "created; the lock is held for the whole run.")
     seen = {}
     for site in sites:
         name = site["server_name"].split()[0] \
@@ -9657,16 +9724,45 @@ def build_parser(lang):
     catalogs = load_catalogs()
     help_text = catalogs.get(lang, {}).get("help_main", "PHP manager")
     parser = argparse.ArgumentParser(prog="php-manager", description=help_text)
-    parser.add_argument("--lang", choices=["en", "vi"], default=None)
+    parser.add_argument("--lang", choices=["en", "vi"], default=None, help="interface language en|vi (detailed errors are English)")
     parser.add_argument("--root", default=os.environ.get(
         "PHP_MANAGER_ROOT", "/"),
         help="sandbox root prefix (testing); default /")
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="print what would happen, change nothing")
     parser.add_argument("--version", action="version",
                         version="php-manager 1.1 (Ubuntu+Nginx)")
     sub = parser.add_subparsers(dest="command")
 
+    _help = {
+        "inventory": "read-only: installed PHP, sites, pools, "
+                     "workers, consumers",
+        "discover": "read-only: supported PHP branches from "
+                    "php.net (or cache with --offline)",
+        "plan": "read-only: what install/switch would do",
+        "dependencies": "install build dependencies via APT",
+        "install": "build+install a PHP version side by side",
+        "upgrade": "alias of install for a newer patch release",
+        "setup-fpm": "create/repair FPM pools+unit for a version",
+        "switch-cli": "point the default php CLI at a version",
+        "switch-site": "switch one website to a PHP version",
+        "create-site": "create a new Nginx site on a version",
+        "switch-worker": "switch one worker/cron/supervisor file",
+        "extensions": "list/check/enable/disable/PECL extensions",
+        "tune": "apply security/performance tuning to a version",
+        "backup": "snapshot managed config now",
+        "backups": "read-only: list backups and disk usage",
+        "prune-backups": "delete old backups (dry-run unless "
+                         "--confirm PRUNE)",
+        "rollback": "restore a backup (needs --confirm "
+                    "ROLLBACK-<id>)",
+        "recover": "recover an interrupted transaction journal",
+        "retire": "keep/disable/remove an old PHP version",
+        "health": "read-only: CLI/FPM/Nginx health checks",
+    }
+
     def add(name, **kw):
+        kw.setdefault("help", _help.get(name, ""))
+        kw.setdefault("description", _help.get(name, ""))
         return sub.add_parser(name, **kw)
 
     p = add("inventory"); p.add_argument("--json", action="store_true")

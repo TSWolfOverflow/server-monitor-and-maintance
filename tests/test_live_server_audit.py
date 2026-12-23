@@ -501,3 +501,63 @@ class Round4Test(unittest.TestCase):
         with self.assertRaises(pm.ManagerError):
             pm.switch_site(fx.m, "example.test", "8.5.1",
                            allow_missing=True)
+
+
+class Round5Test(unittest.TestCase):
+    def test_restore_allowlist_table(self):
+        fx = Fixture(self)
+        for denied in ("/etc/passwd", "/etc/shadow", "/etc/sudoers",
+                       "/etc/hosts", "/root/.ssh/authorized_keys",
+                       "/etc/nginx/../../etc/passwd"):
+            self.assertFalse(pm.restore_path_allowed(
+                fx.m, fx.root / denied.lstrip("/")), denied)
+        for allowed in ("/etc/nginx/nginx.conf",
+                        "/etc/logrotate.d/php-src-8.5.1",
+                        "/etc/logrotate.d", "/etc/cron.hourly"):
+            self.assertTrue(pm.restore_path_allowed(
+                fx.m, fx.root / allowed.lstrip("/")), allowed)
+
+    def test_cli_confirm_tokens_required(self):
+        fx = Fixture(self)
+        backup = pm.Backup(fx.m, "manual")
+        backup.snapshot(fx.root / "etc/nginx/nginx.conf")
+        backup_id = backup.save()
+        self.assertEqual(pm.main(
+            ["--root", str(fx.root), "rollback", backup_id,
+             "--confirm", "WRONG"]), 3)
+        self.assertEqual(pm.main(
+            ["--root", str(fx.root), "retire", "8.3.6",
+             "--policy", "disable"]), 3)
+        self.assertEqual(pm.main(
+            ["--root", str(fx.root), "extensions", "disable",
+             "8.5.1", "redis"]), 3)
+
+    def test_validate_version_table(self):
+        for bad in ("..", "8..3", "8.3", "8.3.6.1", "-8.3.6",
+                    "8.3.x", ""):
+            with self.assertRaises(pm.ManagerError):
+                pm.validate_version(bad)
+        self.assertEqual(pm.validate_version("8.3.6"), "8.3.6")
+
+    def test_nested_journal_refused(self):
+        fx = Fixture(self)
+        m = pm.Manager(root=str(fx.root))
+        with pm.journaled_mutation(m, "switch-site"):
+            with self.assertRaises(pm.ManagerError):
+                with pm.journaled_mutation(m, "switch-site"):
+                    pass
+
+    def test_setuid_mode_refused(self):
+        fx = Fixture(self)
+        with self.assertRaises(pm.ManagerError):
+            pm.Manager(root=str(fx.root)).write_system_file(
+                fx.root / "etc/nginx/x.conf", "x", 0o4755)
+
+    def test_list_backups_deep_manifest_no_crash(self):
+        fx = Fixture(self)
+        entry = fx.m.backup_root / "20261223T000000-manual-abc123"
+        entry.mkdir(parents=True)
+        (entry / "manifest.json").write_text(
+            "[" * 20000 + "]" * 20000)
+        rows = pm.list_backups(fx.m)
+        self.assertTrue(any(r.get("incomplete") for r in rows))

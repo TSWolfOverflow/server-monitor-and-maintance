@@ -727,3 +727,29 @@ missing-scope snapshot vs restore allowlist). Evidence: unit
 174 PASS (1 skipped under root), sandbox PASS. NOT_RUN:
 real-host integration, 2/4 GiB cgroup build (BLOCKED),
 reboot, production. **Production still NO-GO.**
+
+## Re-audit round 5 (mutation testing, concurrency/state, scaling, compat/CLI)
+
+Mutation testing: 39 semantic mutations, 24 killed / 15 survived
+(62%). Core transaction/parity/consumer/budget guards have real
+regression teeth; gaps were CLI-layer confirm tokens, restore
+allowlist, sandbox-install assertion strength, expected-sha256
+pin, nested-journal guard, fail-closed resource/disk gates -
+regression tests added for the main ones. Scaling: parse_sites
+quadratic via file_map rebuilt per file (10k nginx files = 60 s)
+fixed; inventory parse memoization (opt-in, cleared on writes);
+bulk switch now prints site/backup estimate. Concurrency/state:
+list_backups deep-JSON crash + uncapped manifest fixed, future
+created_at prune ordering fixed, umask-proof state file modes,
+flock errno distinction, legacy/cache messages. CLI: subcommand
+help for all 20 commands, exit-code table documented, dead
+locale keys removed, detailed-errors-are-English documented.
+Python >=3.8 claim verified statically (exact minimum).
+Remaining known limits: snapshot/validate of very large trees
+is multi-pass (20k files ~43 s combined), backup accumulation
+3-per-mutation with manual prune only, manifest node count
+uncapped (huge trees could exceed the 16 MiB validate cap),
+deep-tree RecursionError in capture, plan/upgrade CLI-level
+test coverage thin, Python 3.8 not run for real. Evidence:
+unit 180 PASS (1 skipped under root), sandbox PASS.
+**Production still NO-GO** (disposable-VM acceptance pending).
